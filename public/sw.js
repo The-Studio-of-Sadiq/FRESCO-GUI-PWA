@@ -1,4 +1,4 @@
-const CACHE_NAME = 'fresco-pwa-v8';
+const CACHE_NAME = 'fresco-pwa-v9';
 const STATIC_ASSETS = [
   '/',
   '/index.html',

@@ -4,7 +4,7 @@ import { pathToFileURL } from 'url';
 import { FRESCODeckConfig } from '../src/types/fresco';
 import { generateFrescoDeck } from '../src/physics/frescoParser';
 import { potentialCurves } from '../src/physics/fort17';
-import { buildFortranRunResult, FortranRunResult, FRESCO_OUTPUT_FILES, projectileSpinOf } from '../src/fortran/frescoResult';
+import { buildFortranRunResult, FortranRunResult, MAX_OUTPUT_FILE_BYTES, projectileSpinOf, sanitizeInputFilename } from '../src/fortran/frescoResult';
 import {
   DECK_FILE,
   FIT_COMMANDS,
@@ -12,6 +12,7 @@ import {
   FitVariable,
   SEARCH_FILE,
   buildSearchFile,
+  ensureDeckKqmax,
   parseSfrescoOutput,
   parseSfrescoScan,
   scanCommands,
@@ -46,7 +47,31 @@ function loadModule(program: Program) {
   return loading;
 }
 
-async function runProgram(program: Program, stdin: string, inputFiles: Record<string, string>, outputFiles: string[]) {
+function readWasmTextFile(FS: any, filePath: string, size: number): string | null {
+  if (size <= 0) return null;
+  const toRead = Math.min(size, MAX_OUTPUT_FILE_BYTES);
+  let bytes: Uint8Array;
+  if (size <= MAX_OUTPUT_FILE_BYTES) {
+    bytes = FS.readFile(filePath, { encoding: 'binary' });
+  } else {
+    const stream = FS.open(filePath, 'r');
+    try {
+      bytes = new Uint8Array(toRead);
+      const bytesRead = FS.read(stream, bytes, 0, toRead, 0);
+      if (bytesRead < toRead) bytes = bytes.subarray(0, bytesRead);
+    } finally {
+      FS.close(stream);
+    }
+  }
+  const probeLen = Math.min(bytes.length, 1024);
+  for (let i = 0; i < probeLen; i++) {
+    if (bytes[i] === 0) return null;
+  }
+  const text = Buffer.from(bytes).toString('utf-8');
+  return size > MAX_OUTPUT_FILE_BYTES ? `${text}\n[truncated at 5 MB]\n` : text;
+}
+
+async function runProgram(program: Program, stdin: string, inputFiles: Record<string, string>, outputFiles: string[] | 'all') {
   const { create, wasmBinary } = await loadModule(program);
   const stdout: string[] = [];
   const stderr: string[] = [];
@@ -57,7 +82,11 @@ async function runProgram(program: Program, stdin: string, inputFiles: Record<st
     print: (line: string) => stdout.push(line),
     printErr: (line: string) => stderr.push(line),
   });
-  for (const [name, text] of Object.entries(inputFiles)) module.FS.writeFile(`/${name}`, text);
+  for (const [name, text] of Object.entries(inputFiles)) {
+    const safe = sanitizeInputFilename(name);
+    if (safe) module.FS.writeFile(`/${safe}`, text);
+  }
+  const preExisting = new Set<string>(module.FS.readdir('/'));
   let exitCode: number | null = 0;
   try {
     exitCode = module.callMain([]);
@@ -69,9 +98,17 @@ async function runProgram(program: Program, stdin: string, inputFiles: Record<st
     }
   }
   const files: Record<string, string> = {};
-  for (const name of outputFiles) {
+  const namesToRead =
+    outputFiles === 'all'
+      ? (module.FS.readdir('/') as string[]).filter((name) => name !== '.' && name !== '..' && !preExisting.has(name))
+      : outputFiles;
+  for (const name of namesToRead) {
     try {
-      files[name] = module.FS.readFile(`/${name}`, { encoding: 'utf8' });
+      const filePath = `/${name}`;
+      const stat = module.FS.stat(filePath);
+      if (module.FS.isDir(stat.mode)) continue;
+      const text = readWasmTextFile(module.FS, filePath, stat.size);
+      if (text !== null) files[name] = text;
     } catch {
       // not written
     }
@@ -80,10 +117,14 @@ async function runProgram(program: Program, stdin: string, inputFiles: Record<st
 }
 
 /** Runs a FRESCO deck (text) or setup; potentials are drawn from the setup's parameters. */
-export async function runFrescoNode(deck: string | FRESCODeckConfig, config?: FRESCODeckConfig): Promise<FortranRunResult> {
+export async function runFrescoNode(
+  deck: string | FRESCODeckConfig,
+  config?: FRESCODeckConfig,
+  inputFiles: Record<string, string> = {},
+): Promise<FortranRunResult> {
   const start = performance.now();
   const text = typeof deck === 'string' ? deck : generateFrescoDeck(deck);
-  const run = await runProgram('fresco', text.endsWith('\n') ? text : `${text}\n`, {}, FRESCO_OUTPUT_FILES);
+  const run = await runProgram('fresco', text.endsWith('\n') ? text : `${text}\n`, inputFiles, 'all');
   const result = buildFortranRunResult({
     engine: 'Fortran FRESCO (WebAssembly)',
     executable: 'fresco.wasm',
@@ -100,8 +141,9 @@ export async function runFrescoNode(deck: string | FRESCODeckConfig, config?: FR
 }
 
 export async function runSfrescoNode(config: FRESCODeckConfig, deckText: string, variables: FitVariable[], datasets: FitDataset[]) {
-  const searchFile = buildSearchFile(config, deckText, variables, datasets);
-  const run = await runProgram('sfresco', FIT_COMMANDS, { [SEARCH_FILE]: searchFile, [DECK_FILE]: deckText }, []);
+  const effectiveDeck = ensureDeckKqmax(deckText, datasets);
+  const searchFile = buildSearchFile(config, effectiveDeck, variables, datasets);
+  const run = await runProgram('sfresco', FIT_COMMANDS, { [SEARCH_FILE]: searchFile, [DECK_FILE]: effectiveDeck }, []);
   const result = parseSfrescoOutput(run.stdout, variables.length);
   if (result.values.length !== variables.length) {
     throw new Error(`SFRESCO did not report fitted values: ${`${run.stdout}\n${run.stderr}`.trim().split('\n').slice(-4).join(' ')}`);
@@ -116,7 +158,8 @@ export async function runSfrescoScanNode(
   datasets: FitDataset[],
   scan: { index: number; from: number; to: number; step: number },
 ) {
-  const searchFile = buildSearchFile(config, deckText, variables, datasets);
-  const run = await runProgram('sfresco', scanCommands(scan.index, scan.from, scan.to, scan.step), { [SEARCH_FILE]: searchFile, [DECK_FILE]: deckText }, []);
+  const effectiveDeck = ensureDeckKqmax(deckText, datasets);
+  const searchFile = buildSearchFile(config, effectiveDeck, variables, datasets);
+  const run = await runProgram('sfresco', scanCommands(scan.index, scan.from, scan.to, scan.step), { [SEARCH_FILE]: searchFile, [DECK_FILE]: effectiveDeck }, []);
   return { points: parseSfrescoScan(run.stdout), searchFile };
 }

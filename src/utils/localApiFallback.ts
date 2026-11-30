@@ -27,10 +27,10 @@ async function readJsonBody(init?: RequestInit): Promise<any> {
 }
 
 async function runLocally(init?: RequestInit): Promise<Response> {
-  const { deckText, config } = await readJsonBody(init);
+  const { deckText, config, inputFiles } = await readJsonBody(init);
   const deck = deckText || (config ? generateFrescoDeck(config) : '');
   if (!deck) return jsonResponse({ error: 'No valid FRESCO configuration or deck text provided.' }, 400);
-  return jsonResponse(await runFrescoWasm(deck));
+  return jsonResponse(await runFrescoWasm(deck, inputFiles));
 }
 
 async function handleLocally(pathname: string, method: string, init?: RequestInit): Promise<Response> {

@@ -6,6 +6,9 @@
 
 type Program = 'fresco' | 'sfresco';
 
+const MAX_OUTPUT_FILE_BYTES = 5 * 1024 * 1024;
+const textDecoder = new TextDecoder('utf-8', { fatal: false });
+
 interface RunRequest {
   id: number;
   program: Program;
@@ -13,7 +16,38 @@ interface RunRequest {
   input: string;
   /** Files placed in the working directory before the run. */
   inputFiles?: Record<string, string>;
-  outputFiles: string[];
+  outputFiles: string[] | 'all';
+}
+
+function sanitizeFilename(name: string): string | null {
+  const base = name.trim().replace(/^.*[\\/]/, '');
+  if (!base || base === '.' || base === '..') return null;
+  return base;
+}
+
+function readFsTextFile(FS: any, filePath: string, size: number): string | null {
+  if (size <= 0) return null;
+  const toRead = Math.min(size, MAX_OUTPUT_FILE_BYTES);
+  let bytes: Uint8Array;
+  if (size <= MAX_OUTPUT_FILE_BYTES) {
+    bytes = FS.readFile(filePath, { encoding: 'binary' });
+  } else {
+    const stream = FS.open(filePath, 'r');
+    try {
+      bytes = new Uint8Array(toRead);
+      const bytesRead = FS.read(stream, bytes, 0, toRead, 0);
+      if (bytesRead < toRead) bytes = bytes.subarray(0, bytesRead);
+    } finally {
+      FS.close(stream);
+    }
+  }
+  // Skip binary unformatted scratch files
+  const probeLen = Math.min(bytes.length, 1024);
+  for (let i = 0; i < probeLen; i++) {
+    if (bytes[i] === 0) return null;
+  }
+  const decoded = textDecoder.decode(bytes);
+  return size > MAX_OUTPUT_FILE_BYTES ? `${decoded}\n[truncated at 5 MB]\n` : decoded;
 }
 
 const base = new URL(`${import.meta.env.BASE_URL}fresco/`, self.location.origin).href;
@@ -59,7 +93,11 @@ self.onmessage = async (event: MessageEvent<RunRequest>) => {
       print: (line: string) => stdout.push(line),
       printErr: (line: string) => stderr.push(line),
     });
-    for (const [name, text] of Object.entries(inputFiles)) module.FS.writeFile(`/${name}`, text);
+    for (const [name, text] of Object.entries(inputFiles)) {
+      const safe = sanitizeFilename(name);
+      if (safe) module.FS.writeFile(`/${safe}`, text);
+    }
+    const preExisting = new Set<string>(module.FS.readdir('/'));
 
     try {
       exitCode = module.callMain([]);
@@ -75,11 +113,19 @@ self.onmessage = async (event: MessageEvent<RunRequest>) => {
     }
 
     const files: Record<string, string> = {};
-    for (const name of outputFiles) {
+    const namesToRead =
+      outputFiles === 'all'
+        ? (module.FS.readdir('/') as string[]).filter((name) => name !== '.' && name !== '..' && !preExisting.has(name))
+        : outputFiles;
+    for (const name of namesToRead) {
       try {
-        files[name] = module.FS.readFile(`/${name}`, { encoding: 'utf8' });
+        const filePath = `/${name}`;
+        const stat = module.FS.stat(filePath);
+        if (module.FS.isDir(stat.mode)) continue;
+        const text = readFsTextFile(module.FS, filePath, stat.size);
+        if (text !== null) files[name] = text;
       } catch {
-        // not written by this run
+        // not written by this run or unreadable
       }
     }
     self.postMessage({ id, exitCode, stdout: stdout.join('\n'), stderr: stderr.join('\n'), files });

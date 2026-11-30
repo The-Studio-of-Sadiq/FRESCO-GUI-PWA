@@ -8,6 +8,8 @@ import { parseFort16Output, parseFrescoDeck, parseFrescoOutChannels, parseFresco
 
 export type FortranEngineLabel = 'Native Fortran (gfortran)' | 'Fortran FRESCO (WebAssembly)';
 
+export const MAX_OUTPUT_FILE_BYTES = 5 * 1024 * 1024;
+
 export interface FortranRunResult {
   success: boolean;
   engineUsed: FortranEngineLabel | 'TypeScript High-Speed Physics Engine';
@@ -19,7 +21,15 @@ export interface FortranRunResult {
   frescoOutRaw: string;
   fort57Raw?: string;
   searchOutRaw?: string;
+  files?: Record<string, string>;
   error?: string;
+}
+
+/** Sanitizes an auxiliary input filename to a safe single basename. */
+export function sanitizeInputFilename(name: string): string | null {
+  const base = name.trim().replace(/^.*[\\/]/, '');
+  if (!base || base === '.' || base === '..' || /[\0<>:"|?*]/.test(base)) return null;
+  return base;
 }
 
 /** Output files a run may leave behind, read by name (fort.N). */
@@ -117,6 +127,11 @@ export function buildFortranRunResult(run: RawFrescoRun): FortranRunResult {
       ? `FRESCO produced no cross sections (exit code ${code}). ${stderr.trim().split('\n')[0] || ''}`.trim()
       : undefined;
 
+  const allFiles: Record<string, string> = { ...files };
+  if (frescoOutRaw && !allFiles['fresco.out']) {
+    allFiles['fresco.out'] = frescoOutRaw;
+  }
+
   return {
     success: !error,
     engineUsed: engine,
@@ -127,6 +142,7 @@ export function buildFortranRunResult(run: RawFrescoRun): FortranRunResult {
     fort16Raw,
     frescoOutRaw,
     fort57Raw,
+    files: allFiles,
     error,
   };
 }
