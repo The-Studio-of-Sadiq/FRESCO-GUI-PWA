@@ -1,4 +1,4 @@
-import { FRESCODeckConfig, RadialPotentialPoint, RadialWavefunction, SMatrixElement } from '../types/fresco';
+import { FRESCODeckConfig, PotentialShape, RadialPotentialPoint, RadialWavefunction, SMatrixElement } from '../types/fresco';
 
 // Elastic S-matrix and wavefunctions from FRESCO's fort.17 (written when wdisk=1), and
 // the optical-potential curves of a setup, using FRESCO's form factors.
@@ -68,10 +68,44 @@ export function parseFort17(text: string): { sMatrix: SMatrixElement[]; wavefunc
 
 const E2 = 1.43997; // MeV fm, FRESCO's e²
 
+/** Radial form factor matching FRESCO's FUNCTION CURVE (frxx2.f) for shapes 0..4. */
+function radialCurve(shape: PotentialShape, deriv: 0 | 1, r: number, radius: number, a: number): number {
+  if (a <= 0) return 0;
+  const rh = (r - radius) / a;
+  const rhl = Math.max(-75, Math.min(75, rh));
+  const e = Math.exp(-rhl);
+  if (deriv === 0) {
+    switch (shape) {
+      case 'woods-saxon':
+        return e / (1 + e);
+      case 'woods-saxon-squared':
+        return (e / (1 + e)) ** 2;
+      case 'gaussian':
+        return Math.exp(-Math.min(rh * rh, 75));
+      case 'yukawa':
+        return e / r;
+      case 'exponential':
+        return e;
+    }
+  }
+  switch (shape) {
+    case 'woods-saxon':
+      return (-4 * e) / (1 + e) ** 2;
+    case 'woods-saxon-squared':
+      return (-8 * e * e) / (1 + e) ** 3;
+    case 'gaussian':
+      return -2 * Math.exp(-Math.min(rh * rh, 75)) * rh;
+    case 'yukawa':
+      return (-e / (r * r)) * (r / a + 1);
+    case 'exponential':
+      return -e;
+  }
+}
+
 /**
- * Optical potential of the elastic channel along r, with FRESCO's shapes (Woods-Saxon
- * volume, surface −4·W_D·E/(1+E)², spin-orbit form factor with ħ²/(mπc)² = 2 fm²) and a
- * uniformly charged sphere for Coulomb. Radii are R = r₀·A_t^(1/3).
+ * Optical potential of the elastic channel along r, using FRESCO's radial form factors
+ * (shapes 0..4, volume, real/imaginary surface derivative, spin-orbit with CONLS = 2 fm²)
+ * and a uniformly charged sphere for Coulomb. Radii are R = r₀·A_t^(1/3).
  */
 export function potentialCurves(config: FRESCODeckConfig): RadialPotentialPoint[] {
   const entrance = config.partitions[0];
@@ -80,19 +114,22 @@ export function potentialCurves(config: FRESCODeckConfig): RadialPotentialPoint[
   if (!entrance || !pot) return [];
   const a13 = Math.cbrt(entrance.target.massNumber);
   const zz = entrance.projectile.chargeNumber * entrance.target.chargeNumber;
-  const ws = (r: number, r0: number, a: number) => 1 / (1 + Math.exp((r - r0 * a13) / a));
-  const e = (r: number, r0: number, a: number) => Math.exp(-(r - r0 * a13) / a);
+  const shape = pot.type ?? 'woods-saxon';
   const rc = pot.rc * a13;
   const rmax = Math.max(config.rmatch, 1);
+  const vd = pot.Vd ?? 0;
+  const vdr = pot.vdr ?? pot.rd;
+  const vda = pot.vda ?? pot.ad;
   const points: RadialPotentialPoint[] = [];
   for (let n = 1; n <= 200; n++) {
     const r = (n / 200) * rmax;
-    const vReal = -pot.V0 * ws(r, pot.r0, pot.a0);
-    const wVol = -pot.W0 * ws(r, pot.rw, pot.aw);
-    const es = e(r, pot.rd, pot.ad);
-    const wSurf = pot.ad > 0 ? (-pot.Wd * 4 * es) / (1 + es) ** 2 : 0;
-    const eso = e(r, pot.rso, pot.aso);
-    const vSpinOrbit = pot.aso > 0 ? (-2 * pot.Vso * eso) / ((1 + eso) ** 2 * pot.aso * r) : 0;
+    const vRealVol = -pot.V0 * radialCurve(shape, 0, r, pot.r0 * a13, pot.a0);
+    const vRealSurf = vd !== 0 ? vd * radialCurve(shape, 1, r, vdr * a13, vda) : 0;
+    const vReal = vRealVol + vRealSurf;
+    const wVol = -pot.W0 * radialCurve(shape, 0, r, pot.rw * a13, pot.aw);
+    const wSurf = pot.Wd !== 0 ? pot.Wd * radialCurve(shape, 1, r, pot.rd * a13, pot.ad) : 0;
+    const vSpinOrbit =
+      pot.Vso !== 0 && pot.aso > 0 ? ((pot.Vso * radialCurve(shape, 1, r, pot.rso * a13, pot.aso)) / pot.aso) * (2 / (4 * r)) : 0;
     const vCoulomb = zz === 0 ? 0 : rc > 0 && r < rc ? ((zz * E2) / (2 * rc)) * (3 - (r * r) / (rc * rc)) : (zz * E2) / r;
     points.push({ r, vReal, wVol, wSurf, vCoulomb, vSpinOrbit, vTotalReal: vReal + vCoulomb, vTotalImag: wVol + wSurf });
   }

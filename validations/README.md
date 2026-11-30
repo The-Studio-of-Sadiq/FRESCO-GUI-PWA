@@ -98,3 +98,18 @@ Searches set up by the app were also checked against data generated with known
 parameters: p + ²⁰⁸Pb at 16 MeV with V = 49, W = 3.5 (fit started from 52.5, 2.5) gave
 V = 49.00 ± 0.34, W = 3.499 ± 0.39, and ¹²C(d,p)¹³C transfer data made with S = 0.60
 (started from 0.85) gave S = 0.6000.
+
+## Form round trip (`npm run validate:forms`)
+
+`forms/roundtrip.mts` takes every deck of FRESCO's own test suite (`src/test/*.nin`), reads it
+into the Simulate form's model (`parseFrescoDeck`), writes it back out (`generateFrescoDeck`)
+and runs both with the WebAssembly FRESCO. All 19 give the same cross sections, so importing a
+deck into the form never changes its physics. What the form cannot edit (other potential types
+and shapes, `&step` couplings, cluster overlaps, other coupling kinds, extra `&FRESCO` settings...)
+is kept exactly as written and shown read-only. When the Simulate form is edited on a deck the
+user wrote, value changes are written into that deck in place (`src/physics/deckPatch.ts`).
+
+The same 19 decks were also run with the WebAssembly engine and with gfortran FRESCO built from
+`src/source` (2026-11-30): 14 match to every printed digit, and the other 5 differ only in the
+5th–7th significant figure (worst 8.5×10⁻⁴ relative, on a 3×10⁻⁵ mb CDCC value). gfortran -O0 and
+-O3 builds agree exactly with each other, so that residue is flang vs gfortran floating point.

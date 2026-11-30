@@ -12,16 +12,18 @@ import {
 } from 'recharts';
 import { AlertTriangle, CheckCircle2, Download, Loader2, Upload, X } from 'lucide-react';
 import { AngularChannel, ExperimentalDataSet, SimulationOutput } from '../types/fresco';
+import { describeOutputFile, formatFileSize, parseFort38, parseFort56, parseFort58 } from '../physics/frescoOutputs';
 import { Button, Card, Segmented, SelectField } from './ui';
 
 interface ResultsPanelProps {
   output: SimulationOutput | null;
+  outputFiles?: Record<string, string>;
   isRunning: boolean;
   /** Why the real FRESCO engine was not used for the current result, if it wasn't. */
   fallbackReason: string | null;
 }
 
-type View = 'xs' | 'ratio' | 'ay' | 'potentials' | 'smatrix' | 'wavefunctions';
+type View = 'xs' | 'ratio' | 'ay' | 'potentials' | 'smatrix' | 'wavefunctions' | 'boundwf' | 'partialxs';
 
 const AXIS = '#94a3b8';
 const GRID = '#1e293b';
@@ -50,17 +52,32 @@ function angleTicks(lo: number, hi: number): number[] {
   return ticks;
 }
 
+function downloadTextFile(filename: string, content: string, type = 'text/plain') {
+  const url = URL.createObjectURL(new Blob([content], { type }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
 function downloadCsv(channel: AngularChannel) {
   const csv = [
     'theta_cm_deg,sigma_mb_sr,sigma_rutherford_mb_sr,ratio_to_rutherford,Ay',
     ...channel.points.map((p) => `${p.angleCm},${p.sigmaMb},${p.sigmaRutherford},${p.ratioRutherford},${p.ay}`),
   ].join('\n');
-  const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `fresco_${channel.label.replace(/[^\w.+-]+/g, '_')}.csv`;
-  a.click();
-  URL.revokeObjectURL(url);
+  downloadTextFile(`fresco_${channel.label.replace(/[^\w.+-]+/g, '_')}.csv`, csv, 'text/csv');
+}
+
+function sortOutputFilenames(a: string, b: string): number {
+  if (a === 'fresco.out') return -1;
+  if (b === 'fresco.out') return 1;
+  const ma = /^fort\.(\d+)$/.exec(a);
+  const mb = /^fort\.(\d+)$/.exec(b);
+  if (ma && mb) return Number(ma[1]) - Number(mb[1]);
+  if (ma) return -1;
+  if (mb) return 1;
+  return a.localeCompare(b);
 }
 
 function engineInfo(engine?: string) {
@@ -81,13 +98,33 @@ function parseDataFile(name: string, text: string): ExperimentalDataSet | null {
   return points.length ? { id: `exp_${Date.now()}`, name, reference: 'Uploaded data', points } : null;
 }
 
-export const ResultsPanel: React.FC<ResultsPanelProps> = ({ output, isRunning, fallbackReason }) => {
+export const ResultsPanel: React.FC<ResultsPanelProps> = ({ output, outputFiles, isRunning, fallbackReason }) => {
   const [view, setView] = useState<View>('xs');
   const [channelIndex, setChannelIndex] = useState(0);
   const [logScale, setLogScale] = useState(true);
   const [expData, setExpData] = useState<ExperimentalDataSet | null>(null);
   const [dataError, setDataError] = useState<string | null>(null);
+  const [partialSource, setPartialSource] = useState<'fort38' | 'fort56'>('fort38');
+  const [boundWaveIndex, setBoundWaveIndex] = useState(0);
   const fileInput = useRef<HTMLInputElement>(null);
+
+  const boundWavefunctions = useMemo(() => (outputFiles?.['fort.58'] ? parseFort58(outputFiles['fort.58']) : []), [outputFiles]);
+  const partialJpi = useMemo(() => (outputFiles?.['fort.38'] ? parseFort38(outputFiles['fort.38']) : []), [outputFiles]);
+  const fusionJ = useMemo(() => (outputFiles?.['fort.56'] ? parseFort56(outputFiles['fort.56']) : []), [outputFiles]);
+  const fileEntries = useMemo(() => {
+    const map: Record<string, string> = { ...(outputFiles ?? {}) };
+    if (output?.frescoOut && !map['fresco.out']) map['fresco.out'] = output.frescoOut;
+    if (output?.fort16 && !map['fort.16']) map['fort.16'] = output.fort16;
+    return Object.entries(map)
+      .filter(([, text]) => text.length > 0)
+      .sort(([a], [b]) => sortOutputFilenames(a, b))
+      .map(([name, text]) => ({
+        name,
+        text,
+        bytes: new Blob([text]).size,
+        description: describeOutputFile(name),
+      }));
+  }, [outputFiles, output]);
 
   // FRESCO runs list every outgoing channel; the approximate model has only the elastic one.
   const channels: AngularChannel[] = output?.channels?.length
@@ -105,10 +142,14 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({ output, isRunning, f
     if (hasAy) v.push({ value: 'ay', label: 'Analysing power' });
     if (output?.potentials.length) v.push({ value: 'potentials', label: 'Potential' });
     if (output?.sMatrix.length) v.push({ value: 'smatrix', label: 'S-matrix' });
+    if (partialJpi.length > 0 || fusionJ.length > 0) v.push({ value: 'partialxs', label: 'σ(J^π)' });
     if (output?.wavefunctions.length) v.push({ value: 'wavefunctions', label: 'Wavefunction' });
+    if (boundWavefunctions.length > 0) v.push({ value: 'boundwf', label: 'Bound w.f.' });
     return v;
-  }, [charged, hasAy, output]);
+  }, [charged, hasAy, output, partialJpi.length, fusionJ.length, boundWavefunctions.length]);
   const activeView = views.some((v) => v.value === view) ? view : 'xs';
+  const activePartialSource: 'fort38' | 'fort56' =
+    partialSource === 'fort38' && partialJpi.length > 0 ? 'fort38' : fusionJ.length > 0 ? 'fort56' : 'fort38';
 
   // Rutherford is 0 for neutral projectiles; leave it out rather than plot zeros on a log axis.
   const chartData = useMemo(
@@ -267,6 +308,31 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({ output, isRunning, f
               ))}
             </select>
           )}
+          {activeView === 'boundwf' && boundWavefunctions.length > 1 && (
+            <select
+              aria-label="Bound state overlap"
+              value={Math.min(boundWaveIndex, boundWavefunctions.length - 1)}
+              onChange={(e) => setBoundWaveIndex(Number(e.target.value))}
+              className="bg-slate-950 border border-slate-700 rounded-md px-2 py-1 text-xs text-slate-100 cursor-pointer focus:outline-none focus:ring-2 focus:ring-cyan-500/60"
+            >
+              {boundWavefunctions.map((w, i) => (
+                <option key={i} value={i}>
+                  {w.label}
+                </option>
+              ))}
+            </select>
+          )}
+          {activeView === 'partialxs' && partialJpi.length > 0 && fusionJ.length > 0 && (
+            <Segmented
+              label="Partial cross section table"
+              options={[
+                { value: 'fort38', label: 'J^π (fort.38)' },
+                { value: 'fort56', label: 'Fusion / total (fort.56)' },
+              ]}
+              value={activePartialSource}
+              onChange={setPartialSource}
+            />
+          )}
           {(activeView === 'xs' || activeView === 'ratio') && (
             <Segmented
               label="Y axis scale"
@@ -378,6 +444,46 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({ output, isRunning, f
                     </React.Fragment>
                   ))}
                 </ComposedChart>
+              ) : activeView === 'partialxs' ? (
+                activePartialSource === 'fort38' ? (
+                  <ComposedChart data={partialJpi} margin={{ top: 8, right: 12, left: 4, bottom: 12 }}>
+                    <CartesianGrid stroke={GRID} />
+                    <XAxis dataKey="j" type="number" stroke={AXIS} tick={{ fontSize: 11 }} label={{ value: 'J', position: 'insideBottom', offset: -4, fill: AXIS, fontSize: 12 }} />
+                    <YAxis stroke={AXIS} tick={{ fontSize: 11 }} width={64} tickFormatter={tickFmt} label={{ value: 'σ (mb)', angle: -90, position: 'insideLeft', fill: AXIS, fontSize: 12 }} />
+                    <Tooltip contentStyle={tooltipStyle} formatter={(v) => fmt(v)} labelFormatter={(j) => `J = ${j}`} />
+                    <Legend verticalAlign="top" height={28} wrapperStyle={{ fontSize: 12 }} />
+                    <Line dataKey="plusMb" name="σ(J⁺)" stroke="#22d3ee" strokeWidth={2} dot={{ r: 2 }} connectNulls isAnimationActive={false} />
+                    <Line dataKey="minusMb" name="σ(J⁻)" stroke="#a78bfa" strokeWidth={2} dot={{ r: 2 }} connectNulls isAnimationActive={false} />
+                    <Line dataKey="totalMb" name="Total σ(J)" stroke="#4ade80" strokeDasharray="4 3" dot={false} isAnimationActive={false} />
+                  </ComposedChart>
+                ) : (
+                  <ComposedChart data={fusionJ} margin={{ top: 8, right: 12, left: 4, bottom: 12 }}>
+                    <CartesianGrid stroke={GRID} />
+                    <XAxis dataKey="j" type="number" stroke={AXIS} tick={{ fontSize: 11 }} label={{ value: 'J', position: 'insideBottom', offset: -4, fill: AXIS, fontSize: 12 }} />
+                    <YAxis stroke={AXIS} tick={{ fontSize: 11 }} width={64} tickFormatter={tickFmt} label={{ value: 'σ (mb)', angle: -90, position: 'insideLeft', fill: AXIS, fontSize: 12 }} />
+                    <Tooltip contentStyle={tooltipStyle} formatter={(v) => fmt(v)} labelFormatter={(j) => `J = ${j}`} />
+                    <Legend verticalAlign="top" height={28} wrapperStyle={{ fontSize: 12 }} />
+                    <Line dataKey="totalMb" name="Total reaction" stroke="#22d3ee" strokeWidth={2} dot={{ r: 2 }} isAnimationActive={false} />
+                    <Line dataKey="fusionMb" name="Fusion / absorption" stroke="#fbbf24" strokeWidth={2} dot={{ r: 2 }} isAnimationActive={false} />
+                    <Line dataKey="outgoingMb" name="Outgoing (non-fusion)" stroke="#4ade80" strokeDasharray="4 3" dot={false} isAnimationActive={false} />
+                  </ComposedChart>
+                )
+              ) : activeView === 'boundwf' ? (
+                (() => {
+                  const activeBound = boundWavefunctions[Math.min(boundWaveIndex, boundWavefunctions.length - 1)];
+                  return (
+                    <ComposedChart data={activeBound?.points ?? []} margin={{ top: 8, right: 12, left: 4, bottom: 12 }}>
+                      <CartesianGrid stroke={GRID} />
+                      <XAxis dataKey="r" type="number" stroke={AXIS} tick={{ fontSize: 11 }} label={{ value: 'r (fm)', position: 'insideBottom', offset: -4, fill: AXIS, fontSize: 12 }} />
+                      <YAxis stroke={AXIS} tick={{ fontSize: 11 }} width={64} tickFormatter={tickFmt} />
+                      <Tooltip contentStyle={tooltipStyle} formatter={(v) => fmt(v)} labelFormatter={(r) => `r = ${r} fm`} />
+                      <Legend verticalAlign="top" height={28} wrapperStyle={{ fontSize: 12 }} />
+                      <Line dataKey="uReal" name={activeBound?.isComplex ? 'Re u(r)' : 'u(r)'} stroke="#22d3ee" dot={false} isAnimationActive={false} />
+                      {activeBound?.isComplex && <Line dataKey="uImag" name="Im u(r)" stroke="#a78bfa" dot={false} isAnimationActive={false} />}
+                      <Line dataKey="probDensity" name="|u(r)|²" stroke="#4ade80" strokeDasharray="4 3" dot={false} isAnimationActive={false} />
+                    </ComposedChart>
+                  );
+                })()
               ) : (
                 <ComposedChart data={output.wavefunctions[Math.min(waveIndex, output.wavefunctions.length - 1)]?.points ?? []} margin={{ top: 8, right: 12, left: 4, bottom: 12 }}>
                   <CartesianGrid stroke={GRID} />
@@ -393,6 +499,52 @@ export const ResultsPanel: React.FC<ResultsPanelProps> = ({ output, isRunning, f
             </ResponsiveContainer>
           )}
         </div>
+
+        {fileEntries.length > 0 && (
+          <details className="group border border-slate-800 rounded-lg">
+            <summary className="px-3 py-2 text-sm text-slate-300 cursor-pointer select-none flex items-center justify-between gap-2">
+              <span>Output files ({fileEntries.length})</span>
+            </summary>
+            <div className="px-3 pb-3 pt-1 space-y-2 border-t border-slate-800/70">
+              <div className="flex justify-end">
+                <Button
+                  variant="secondary"
+                  className="text-xs px-2.5 py-1"
+                  onClick={() => {
+                    const bundle = fileEntries
+                      .map((f) => `===== ${f.name} (${formatFileSize(f.bytes)}) =====\n${f.text.trimEnd()}\n`)
+                      .join('\n');
+                    downloadTextFile('fresco-outputs.txt', bundle);
+                  }}
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Download all
+                </Button>
+              </div>
+              <ul className="divide-y divide-slate-800/70">
+                {fileEntries.map((f) => (
+                  <li key={f.name} className="py-1.5 flex items-center justify-between gap-2 text-xs">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-slate-100">{f.name}</span>
+                        <span className="text-slate-500 tabular-nums">{formatFileSize(f.bytes)}</span>
+                      </div>
+                      {f.description && <p className="text-slate-400 truncate">{f.description}</p>}
+                    </div>
+                    <Button
+                      variant="ghost"
+                      className="px-2 py-1 text-xs shrink-0"
+                      aria-label={`Download ${f.name}`}
+                      onClick={() => downloadTextFile(f.name, f.text)}
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </details>
+        )}
 
         {output.frescoOut && (
           <details className="group border border-slate-800 rounded-lg">

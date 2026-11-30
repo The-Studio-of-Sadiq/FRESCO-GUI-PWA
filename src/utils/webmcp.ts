@@ -74,7 +74,7 @@ const setupSchema = {
 
 const overridesSchema = {
   type: 'object',
-  description: 'Changes applied to an example or setup (not to a deck)',
+  description: 'Changes applied to an example or setup; with a deck they are written into it in place (the rest of the deck stays as written)',
   properties: {
     eLab: { type: 'number', description: 'Beam energy, lab MeV' },
     angleStart: { type: 'number' },

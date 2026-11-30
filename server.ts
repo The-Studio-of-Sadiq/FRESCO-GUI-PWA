@@ -41,12 +41,12 @@ async function startServer() {
 
   app.post("/api/fortran/run-fresco", async (req, res) => {
     try {
-      const { deckText, config } = req.body;
+      const { deckText, config, inputFiles } = req.body;
       const { runFortranFresco, getFortranEngineStatus } = await import("./src/fortran/frescoWrapper");
       const status = await getFortranEngineStatus();
 
       if (status.hasFrescoBinary || status.hasGfortran) {
-        const result = await runFortranFresco(deckText || config);
+        const result = await runFortranFresco(deckText || config, { inputFiles });
         return res.json(result);
       } else {
         // Fallback to TS engine if native Fortran binary is uncompiled/unavailable

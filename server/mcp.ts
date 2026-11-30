@@ -40,7 +40,7 @@ const sourceShape = {
       lmax: z.number().optional(),
     })
     .optional()
-    .describe('Changes applied to an example or setup (not to a deck)'),
+    .describe('Changes applied to an example or setup; with a deck they are written into it in place (the rest of the deck stays as written)'),
 };
 
 const json = (value: unknown) => ({ content: [{ type: 'text' as const, text: JSON.stringify(value, null, 1) }], structuredContent: value as Record<string, unknown> });
