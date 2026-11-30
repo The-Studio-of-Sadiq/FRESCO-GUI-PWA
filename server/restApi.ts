@@ -1,6 +1,7 @@
 import * as z from 'zod';
 import { PRESET_REACTIONS } from '../src/physics/presets';
 import { datasetSchema, resolveSource, Source, summarise, toDatasets, toVariables, variableSchema } from './mcp';
+import { formatFitResult } from '../src/physics/mcpTools';
 import { runFrescoNode, runSfrescoNode } from './frescoNode';
 
 // JSON endpoints for scripts and bots that do not speak MCP. Shared by the Express
@@ -58,15 +59,7 @@ export async function fit(input: unknown): Promise<JsonResult> {
     const result = await runSfrescoNode(config, deck, toVariables(config, parsed.data.variables), toDatasets(config, parsed.data.datasets));
     return {
       status: 200,
-      body: {
-        converged: result.converged,
-        status: result.status,
-        chi2PerPointBefore: result.initialChi2PerPoint,
-        chi2PerPointAfter: result.finalChi2PerPoint,
-        values: parsed.data.variables.map((v, i) => ({ ...v, value: result.values[i].value, error: result.values[i].error })),
-        datasets: result.comparison.map((c) => c.rows),
-        searchFile: result.searchFile,
-      },
+      body: formatFitResult(parsed.data.variables, result),
     };
   } catch (err: any) {
     return { status: 422, body: { error: err?.message ?? String(err) } };

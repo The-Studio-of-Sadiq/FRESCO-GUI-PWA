@@ -27100,6 +27100,123 @@ function parseSfrescoScan(stdout) {
   }));
 }
 
+// src/physics/mcpTools.ts
+var MCP_INSTRUCTIONS = `FRESCO coupled-reaction-channels calculations (Ian J. Thompson's official Fortran FRESCO, compiled to WebAssembly).
+Start with list_examples / get_example to see a setup, then run_fresco with an example id, a modified setup, or any FRESCO namelist deck.
+fit_sfresco fits optical-potential parameters, spectroscopic factors, normalisations or R-matrix poles to data with SFRESCO (MINUIT).
+Energies are lab MeV, angles centre-of-mass degrees, cross sections mb/sr (mb when integrated). Radii are r0 with R = r0\xB7A_target^(1/3).`;
+var POTENTIAL_PARAMETER_NAMES = POTENTIAL_FIT_TERMS.map((t) => t.label);
+function resolveSource(src) {
+  if (src.deck) return { config: parseFrescoDeck(src.deck), deck: src.deck };
+  let config2;
+  if (src.setup) config2 = src.setup;
+  else {
+    const preset = PRESET_REACTIONS.find((p) => p.id === (src.example ?? PRESET_REACTIONS[0].id));
+    if (!preset) throw new Error(`Unknown example "${src.example}". Use list_examples.`);
+    config2 = preset.config;
+  }
+  config2 = { ...config2, ...Object.fromEntries(Object.entries(src.overrides ?? {}).filter(([, v]) => v !== void 0)) };
+  return { config: config2, deck: generateFrescoDeck(config2) };
+}
+function thin(points, max) {
+  if (points.length <= max) return points;
+  const stride = Math.ceil(points.length / max);
+  return points.filter((_, i) => i % stride === 0);
+}
+function summarise(result, maxPoints) {
+  const { output } = result;
+  const channels = (output.channels?.length ? output.channels : [{ label: "Elastic", points: output.angularDistribution }]).map((c, i) => ({
+    channel: i === 0 ? `elastic: ${c.label}` : c.label,
+    integratedMb: i > 0 ? c.integratedMb : void 0,
+    points: thin(c.points, maxPoints).map((p) => ({
+      angle: p.angleCm,
+      sigmaMbSr: p.sigmaMb,
+      ...p.sigmaRutherford > 0 ? { ratioToRutherford: p.ratioRutherford } : {},
+      ...p.ay !== 0 ? { Ay: p.ay } : {}
+    }))
+  }));
+  return {
+    success: result.success,
+    error: result.error,
+    engine: result.engineUsed,
+    reactionCrossSectionMb: output.summary.totalReactionCrossSection || void 0,
+    elasticCrossSectionMb: output.summary.totalElasticCrossSection || void 0,
+    channels,
+    elasticSMatrix: thin(output.sMatrix, maxPoints).map((s) => ({ L: s.l, J: s.j, modulus: s.eta, phaseShiftDeg: s.phaseShiftDeg }))
+  };
+}
+function toVariables(config2, vars) {
+  const transfers = config2.couplings.filter((c) => c.couplingType === "transfer-dwba");
+  return vars.map((v) => {
+    let param;
+    if (v.kind === "potential") {
+      const key = POTENTIAL_FIT_TERMS.find((t) => t.label === v.parameter)?.key;
+      if (!key) throw new Error('potential variables need "parameter"');
+      param = { kind: "potential", potentialIndex: (v.potential ?? 1) - 1, key };
+    } else if (v.kind === "spectroscopic") {
+      const c = transfers[(v.transfer ?? 1) - 1];
+      if (!c) throw new Error(`no transfer coupling ${v.transfer ?? 1}`);
+      param = { kind: "spectroscopic", couplingId: c.id };
+    } else if (v.kind === "normalisation") {
+      param = { kind: "normalisation", dataset: (v.dataset ?? 1) - 1 };
+    } else if (v.kind === "rmatrix-energy") {
+      param = { kind: "rmatrix-energy", term: v.term ?? 1, jtot: v.J ?? 0.5, parity: v.parity ?? 1, energy: v.energy ?? 1 };
+    } else if (v.kind === "rmatrix-width") {
+      param = { kind: "rmatrix-width", term: v.term ?? 1, channel: v.channel ?? 1, width: v.width ?? 0.5 };
+    } else {
+      throw new Error(`Unknown variable kind "${String(v.kind)}"`);
+    }
+    return { param, min: v.min, max: v.max };
+  });
+}
+function toDatasets(config2, sets) {
+  return sets.map((d) => ({
+    type: d.type,
+    partition: d.partition ?? 1,
+    state: d.state ?? 1,
+    quantity: d.quantity ?? "absolute",
+    energy: d.energy ?? config2.eLab,
+    angle: d.angle,
+    integrated: d.integrated,
+    jtot: d.J,
+    parity: d.parity,
+    channel: d.channel,
+    points: d.points.map(([x, value, error2]) => {
+      if (typeof x !== "number" || typeof value !== "number" || typeof error2 !== "number" || !Number.isFinite(x) || !Number.isFinite(value) || !Number.isFinite(error2)) {
+        throw new Error("Each dataset point must be [x, value, error] numbers");
+      }
+      return { x, value, error: error2 };
+    })
+  }));
+}
+function listExamplesResult() {
+  return {
+    examples: PRESET_REACTIONS.map((p) => ({
+      id: p.id,
+      title: p.title,
+      category: p.category,
+      description: p.description
+    }))
+  };
+}
+function getExampleResult(id) {
+  const preset = PRESET_REACTIONS.find((p) => p.id === id);
+  if (!preset) throw new Error(`Unknown example "${id}"`);
+  return { setup: preset.config, deck: generateFrescoDeck(preset.config) };
+}
+function formatFitResult(variables, fit2) {
+  return {
+    converged: fit2.converged,
+    status: fit2.status,
+    chi2PerPointBefore: fit2.initialChi2PerPoint,
+    chi2PerPointAfter: fit2.finalChi2PerPoint,
+    // spectroscopic variables are amplitudes A; the factor is S = A²
+    values: variables.map((v, i) => ({ ...v, value: fit2.values[i].value, error: fit2.values[i].error })),
+    datasets: fit2.comparison.map((c) => c.rows),
+    searchFile: fit2.searchFile
+  };
+}
+
 // server/frescoNode.ts
 import fs from "fs";
 import path from "path";
@@ -27184,7 +27301,7 @@ function potentialCurves(config2) {
 }
 
 // src/fortran/frescoResult.ts
-var FRESCO_OUTPUT_FILES = ["fresco.out", "fort.16", "fort.17", "fort.57", "fort.13", "fort.14", "fort.17", "fort.38", "fort.39", "fort.200"];
+var FRESCO_OUTPUT_FILES = ["fresco.out", "fort.16", "fort.17", "fort.57", "fort.13", "fort.14", "fort.38", "fort.39", "fort.200"];
 function projectileSpinOf(deck) {
   const config2 = typeof deck === "string" ? parseFrescoDeck(deck) : deck;
   return config2.partitions[0]?.projectile.spin ?? 0;
@@ -27345,10 +27462,6 @@ async function runSfrescoScanNode(config2, deckText, variables, datasets, scan) 
 }
 
 // server/mcp.ts
-var MCP_INSTRUCTIONS = `FRESCO coupled-reaction-channels calculations (Ian J. Thompson's official Fortran FRESCO, compiled to WebAssembly).
-Start with list_examples / get_example to see a setup, then run_fresco with an example id, a modified setup, or any FRESCO namelist deck.
-fit_sfresco fits optical-potential parameters, spectroscopic factors, normalisations or R-matrix poles to data with SFRESCO (MINUIT).
-Energies are lab MeV, angles centre-of-mass degrees, cross sections mb/sr (mb when integrated). Radii are r0 with R = r0\xB7A_target^(1/3).`;
 var setupSchema = record(string2(), unknown()).describe("A reaction setup object as returned by get_example (title, eLab, dr, rmatch, rmax, lmax, angleStart/End/Step, partitions, states, potentials, boundStates, couplings).");
 var sourceShape2 = {
   example: string2().optional().describe("Example id from list_examples"),
@@ -27362,48 +27475,8 @@ var sourceShape2 = {
     lmax: number2().optional()
   }).optional().describe("Changes applied to an example or setup (not to a deck)")
 };
-function resolveSource(src) {
-  if (src.deck) return { config: parseFrescoDeck(src.deck), deck: src.deck };
-  let config2;
-  if (src.setup) config2 = src.setup;
-  else {
-    const preset = PRESET_REACTIONS.find((p) => p.id === (src.example ?? PRESET_REACTIONS[0].id));
-    if (!preset) throw new Error(`Unknown example "${src.example}". Use list_examples.`);
-    config2 = preset.config;
-  }
-  config2 = { ...config2, ...Object.fromEntries(Object.entries(src.overrides ?? {}).filter(([, v]) => v !== void 0)) };
-  return { config: config2, deck: generateFrescoDeck(config2) };
-}
-function thin(points, max) {
-  if (points.length <= max) return points;
-  const stride = Math.ceil(points.length / max);
-  return points.filter((_, i) => i % stride === 0);
-}
-function summarise(result, maxPoints) {
-  const { output } = result;
-  const channels = (output.channels?.length ? output.channels : [{ label: "Elastic", points: output.angularDistribution }]).map((c, i) => ({
-    channel: i === 0 ? `elastic: ${c.label}` : c.label,
-    integratedMb: i > 0 ? c.integratedMb : void 0,
-    points: thin(c.points, maxPoints).map((p) => ({
-      angle: p.angleCm,
-      sigmaMbSr: p.sigmaMb,
-      ...p.sigmaRutherford > 0 ? { ratioToRutherford: p.ratioRutherford } : {},
-      ...p.ay !== 0 ? { Ay: p.ay } : {}
-    }))
-  }));
-  return {
-    success: result.success,
-    error: result.error,
-    engine: result.engineUsed,
-    reactionCrossSectionMb: output.summary.totalReactionCrossSection || void 0,
-    elasticCrossSectionMb: output.summary.totalElasticCrossSection || void 0,
-    channels,
-    elasticSMatrix: thin(output.sMatrix, maxPoints).map((s) => ({ L: s.l, J: s.j, modulus: s.eta, phaseShiftDeg: s.phaseShiftDeg }))
-  };
-}
 var json2 = (value) => ({ content: [{ type: "text", text: JSON.stringify(value, null, 1) }], structuredContent: value });
 var fail = (err) => ({ content: [{ type: "text", text: `Error: ${err?.message ?? String(err)}` }], isError: true });
-var POTENTIAL_PARAMETER_NAMES = POTENTIAL_FIT_TERMS.map((t) => t.label);
 var variableSchema = object2({
   kind: _enum(["potential", "spectroscopic", "normalisation", "rmatrix-energy", "rmatrix-width"]),
   potential: number2().int().min(1).optional().describe("potential: potential number (1-based, as in the setup)"),
@@ -27432,49 +27505,12 @@ var datasetSchema = object2({
   channel: number2().int().min(1).optional(),
   points: array(tuple([number2(), number2(), number2()])).describe("[x, value, absolute error] rows")
 });
-function toVariables(config2, vars) {
-  const transfers = config2.couplings.filter((c) => c.couplingType === "transfer-dwba");
-  return vars.map((v) => {
-    let param;
-    if (v.kind === "potential") {
-      const key = POTENTIAL_FIT_TERMS.find((t) => t.label === v.parameter)?.key;
-      if (!key) throw new Error('potential variables need "parameter"');
-      param = { kind: "potential", potentialIndex: (v.potential ?? 1) - 1, key };
-    } else if (v.kind === "spectroscopic") {
-      const c = transfers[(v.transfer ?? 1) - 1];
-      if (!c) throw new Error(`no transfer coupling ${v.transfer ?? 1}`);
-      param = { kind: "spectroscopic", couplingId: c.id };
-    } else if (v.kind === "normalisation") {
-      param = { kind: "normalisation", dataset: (v.dataset ?? 1) - 1 };
-    } else if (v.kind === "rmatrix-energy") {
-      param = { kind: "rmatrix-energy", term: v.term ?? 1, jtot: v.J ?? 0.5, parity: v.parity ?? 1, energy: v.energy ?? 1 };
-    } else {
-      param = { kind: "rmatrix-width", term: v.term ?? 1, channel: v.channel ?? 1, width: v.width ?? 0.5 };
-    }
-    return { param, min: v.min, max: v.max };
-  });
-}
-function toDatasets(config2, sets) {
-  return sets.map((d) => ({
-    type: d.type,
-    partition: d.partition,
-    state: d.state,
-    quantity: d.quantity,
-    energy: d.energy ?? config2.eLab,
-    angle: d.angle,
-    integrated: d.integrated,
-    jtot: d.J,
-    parity: d.parity,
-    channel: d.channel,
-    points: d.points.map(([x, value, error2]) => ({ x, value, error: error2 }))
-  }));
-}
 function createMcpServer() {
   const server = new McpServer({ name: "fresco", version: "1.0.0" }, { instructions: MCP_INSTRUCTIONS });
   server.registerTool(
     "list_examples",
     { title: "List example reactions", description: "Ready-made reaction setups (elastic, transfer, heavy-ion, neutron).", inputSchema: {} },
-    async () => json2({ examples: PRESET_REACTIONS.map((p) => ({ id: p.id, title: p.title, category: p.category, description: p.description })) })
+    async () => json2(listExamplesResult())
   );
   server.registerTool(
     "get_example",
@@ -27484,9 +27520,11 @@ function createMcpServer() {
       inputSchema: { id: string2() }
     },
     async ({ id }) => {
-      const preset = PRESET_REACTIONS.find((p) => p.id === id);
-      if (!preset) return fail(new Error(`Unknown example "${id}"`));
-      return json2({ setup: preset.config, deck: generateFrescoDeck(preset.config) });
+      try {
+        return json2(getExampleResult(id));
+      } catch (err) {
+        return fail(err);
+      }
     }
   );
   server.registerTool(
@@ -27540,16 +27578,7 @@ function createMcpServer() {
       try {
         const { config: config2, deck } = resolveSource(args);
         const fit2 = await runSfrescoNode(config2, deck, toVariables(config2, args.variables), toDatasets(config2, args.datasets));
-        return json2({
-          converged: fit2.converged,
-          status: fit2.status,
-          chi2PerPointBefore: fit2.initialChi2PerPoint,
-          chi2PerPointAfter: fit2.finalChi2PerPoint,
-          // spectroscopic variables are amplitudes A; the factor is S = A²
-          values: args.variables.map((v, i) => ({ ...v, value: fit2.values[i].value, error: fit2.values[i].error })),
-          datasets: fit2.comparison.map((c) => c.rows),
-          searchFile: fit2.searchFile
-        });
+        return json2(formatFitResult(args.variables, fit2));
       } catch (err) {
         return fail(err);
       }
@@ -27646,15 +27675,7 @@ async function fit(input) {
     const result = await runSfrescoNode(config2, deck, toVariables(config2, parsed.data.variables), toDatasets(config2, parsed.data.datasets));
     return {
       status: 200,
-      body: {
-        converged: result.converged,
-        status: result.status,
-        chi2PerPointBefore: result.initialChi2PerPoint,
-        chi2PerPointAfter: result.finalChi2PerPoint,
-        values: parsed.data.variables.map((v, i) => ({ ...v, value: result.values[i].value, error: result.values[i].error })),
-        datasets: result.comparison.map((c) => c.rows),
-        searchFile: result.searchFile
-      }
+      body: formatFitResult(parsed.data.variables, result)
     };
   } catch (err) {
     return { status: 422, body: { error: err?.message ?? String(err) } };
