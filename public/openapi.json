@@ -20,7 +20,17 @@
         "summary": "Run FRESCO on an example, a setup or a FRESCO deck",
         "requestBody": {
           "required": true,
-          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Source" }, "example": { "example": "p_208pb_16mev", "overrides": { "eLab": 30 }, "maxPoints": 50 } } }
+          "content": {
+            "application/json": {
+              "schema": {
+                "allOf": [
+                  { "$ref": "#/components/schemas/Source" },
+                  { "$ref": "#/components/schemas/RunOptions" }
+                ]
+              },
+              "example": { "example": "p_208pb_16mev", "overrides": { "eLab": 30 }, "maxPoints": 50 }
+            }
+          }
         },
         "responses": {
           "200": { "description": "Cross sections per channel, elastic S-matrix and the deck that ran", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RunResult" } } } },
@@ -75,7 +85,12 @@
           "example": { "type": "string", "description": "Example id from /api/examples" },
           "setup": { "type": "object", "description": "Setup object as in /api/examples (title, eLab, dr, rmatch, rmax, lmax, angleStart, angleEnd, angleStep, partitions, states, potentials, boundStates, couplings)" },
           "deck": { "type": "string", "description": "A FRESCO namelist input deck; runs exactly as written" },
-          "overrides": { "type": "object", "description": "Numbers applied to an example or setup: eLab, angleStart, angleEnd, angleStep, lmax", "additionalProperties": { "type": "number" } },
+          "overrides": { "type": "object", "description": "Numbers applied to an example or setup: eLab, angleStart, angleEnd, angleStep, lmax", "additionalProperties": { "type": "number" } }
+        }
+      },
+      "RunOptions": {
+        "type": "object",
+        "properties": {
           "maxPoints": { "type": "integer", "default": 200, "minimum": 10, "maximum": 2000 },
           "includeListing": { "type": "boolean", "default": false, "description": "Also return FRESCO's text output" }
         }

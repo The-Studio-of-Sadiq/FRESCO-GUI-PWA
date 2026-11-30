@@ -120,6 +120,7 @@ export const FitPanel: React.FC<FitPanelProps> = ({ config, deckText, isCustomDe
   const [outcome, setOutcome] = useState<{ run: SfrescoRun; variables: FitVariable[]; starting: number[]; drafts: DatasetDraft[] } | null>(null);
   const [scanResult, setScanResult] = useState<{ label: string; points: { value: number; chi2PerPoint: number }[] } | null>(null);
   const resultRef = useRef<HTMLDivElement>(null);
+  const prevScanVarIdRef = useRef<string | null>(null);
 
   const transfers = config.couplings.filter((c) => c.couplingType === 'transfer-dwba');
   const channelOptions = config.partitions.flatMap((p, pi) =>
@@ -228,11 +229,12 @@ export const FitPanel: React.FC<FitPanelProps> = ({ config, deckText, isCustomDe
   };
 
   const runScan = async () => {
+    const v = variables[scan.index];
+    if (!v) return;
     setError(null);
     setScanResult(null);
     setIsRunning(true);
     try {
-      const v = variables[scan.index];
       const { points } = await runSfrescoScan(config, deckText, variables, fitDatasets(), { index: scan.index + 1, from: scan.from, to: scan.to, step: scan.step });
       setScanResult({ label: labelOf(v.param), points });
     } catch (err: any) {
@@ -255,6 +257,22 @@ export const FitPanel: React.FC<FitPanelProps> = ({ config, deckText, isCustomDe
     const span = Math.max(Math.abs(start) * 0.2, 0.1);
     setScan({ index, from: Number((start - span).toPrecision(4)), to: Number((start + span).toPrecision(4)), step: Number((span / 5).toPrecision(3)) });
   };
+
+  const scanVarKey = variables.map((v) => parameterId(v.param)).join('|');
+  useEffect(() => {
+    if (variables.length === 0) {
+      prevScanVarIdRef.current = null;
+      if (scan.index !== 0) setScan({ index: 0, from: 0, to: 0, step: 0 });
+      return;
+    }
+    const clamped = Math.max(0, Math.min(scan.index, variables.length - 1));
+    const currentId = parameterId(variables[clamped].param);
+    if (clamped !== scan.index || (mode === 'scan' && prevScanVarIdRef.current !== currentId)) {
+      pickScanVariable(clamped);
+    }
+    prevScanVarIdRef.current = currentId;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scanVarKey, scan.index, mode]);
 
   const toggle = (id: string) =>
     setSelected((prev) => {
@@ -426,15 +444,22 @@ export const FitPanel: React.FC<FitPanelProps> = ({ config, deckText, isCustomDe
                   excitation functions.
                 </p>
                 {poles.map((p, i) => (
-                  <div key={p.id} className="grid grid-cols-[repeat(4,minmax(0,1fr))_auto] gap-2 items-end">
+                  <div key={p.id} className="grid grid-cols-3 sm:grid-cols-[repeat(5,minmax(0,1fr))_auto] gap-2 items-end">
                     <NumField label="J" step={0.5} min={0} value={p.jtot} onChange={(jtot) => setPoles((ps) => ps.map((x) => (x.id === p.id ? { ...x, jtot } : x)))} />
                     <SelectField label="π" value={String(p.parity)} onChange={(v) => setPoles((ps) => ps.map((x) => (x.id === p.id ? { ...x, parity: Number(v) as 1 | -1 } : x)))}>
                       <option value="1">+</option>
                       <option value="-1">−</option>
                     </SelectField>
                     <NumField label="Energy" unit="MeV" step={0.01} value={p.energy} onChange={(energy) => setPoles((ps) => ps.map((x) => (x.id === p.id ? { ...x, energy } : x)))} />
+                    <NumField
+                      label="Channel"
+                      step={1}
+                      min={1}
+                      value={p.channel}
+                      onChange={(channel) => setPoles((ps) => ps.map((x) => (x.id === p.id ? { ...x, channel: Math.max(1, Math.round(channel)) } : x)))}
+                    />
                     <NumField label="Width" step={0.01} value={p.width} onChange={(width) => setPoles((ps) => ps.map((x) => (x.id === p.id ? { ...x, width } : x)))} />
-                    <Button variant="ghost" className="px-2 mb-0.5" aria-label={`Remove pole ${i + 1}`} onClick={() => setPoles((ps) => ps.filter((x) => x.id !== p.id))}>
+                    <Button variant="ghost" className="px-2 mb-0.5 justify-self-end" aria-label={`Remove pole ${i + 1}`} onClick={() => setPoles((ps) => ps.filter((x) => x.id !== p.id))}>
                       <Trash2 className="w-4 h-4" />
                     </Button>
                   </div>
@@ -486,7 +511,7 @@ export const FitPanel: React.FC<FitPanelProps> = ({ config, deckText, isCustomDe
             {mode === 'scan' && variables.length > 0 && (
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
                 <div className="col-span-2 sm:col-span-4">
-                  <SelectField label="Scan" value={String(scan.index)} onChange={(v) => pickScanVariable(Number(v))}>
+                  <SelectField label="Scan" value={String(Math.min(scan.index, Math.max(0, variables.length - 1)))} onChange={(v) => pickScanVariable(Number(v))}>
                     {variables.map((v, i) => (
                       <option key={parameterId(v.param)} value={i}>
                         {labelOf(v.param)}
@@ -504,7 +529,7 @@ export const FitPanel: React.FC<FitPanelProps> = ({ config, deckText, isCustomDe
               <Button
                 variant="primary"
                 onClick={mode === 'fit' ? runFit : runScan}
-                disabled={!!problem || isRunning || (mode === 'scan' && !(scan.step > 0 && scan.to > scan.from))}
+                disabled={!!problem || isRunning || (mode === 'scan' && (!variables[scan.index] || !(scan.step > 0 && scan.to > scan.from)))}
                 className="flex-1 py-2.5"
               >
                 {isRunning ? <Loader2 className="w-4 h-4 animate-spin" /> : <Play className="w-4 h-4 fill-current" />}

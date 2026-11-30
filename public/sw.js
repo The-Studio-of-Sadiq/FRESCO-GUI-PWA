@@ -1,4 +1,4 @@
-const CACHE_NAME = 'fresco-pwa-v7';
+const CACHE_NAME = 'fresco-pwa-v8';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
@@ -10,14 +10,6 @@ const STATIC_ASSETS = [
   '/icon-192.png',
   '/icon-512.png',
   '/maskable-icon-512.png',
-  '/images/fresco_social_banner.jpg',
-  '/images/fresco_hero_poster.jpg',
-  '/images/fresco_logo_dark.jpg',
-  '/images/fresco_logo_horizontal.jpg',
-  '/images/fresco_logo_vertical.jpg',
-  '/images/fresco_app_icon.jpg',
-  '/images/fresco_design_system_board.jpg',
-  '/images/fresco_og_image.jpg',
   // Official FRESCO Fortran compiled to WebAssembly (offline simulations)
   '/fresco/fresco.js',
   '/fresco/fresco.wasm',

@@ -23,7 +23,7 @@ export interface FortranRunResult {
 }
 
 /** Output files a run may leave behind, read by name (fort.N). */
-export const FRESCO_OUTPUT_FILES = ['fresco.out', 'fort.16', 'fort.17', 'fort.57', 'fort.13', 'fort.14', 'fort.17', 'fort.38', 'fort.39', 'fort.200'];
+export const FRESCO_OUTPUT_FILES = ['fresco.out', 'fort.16', 'fort.17', 'fort.57', 'fort.13', 'fort.14', 'fort.38', 'fort.39', 'fort.200'];
 
 export function projectileSpinOf(deck: string | FRESCODeckConfig): number {
   const config = typeof deck === 'string' ? parseFrescoDeck(deck) : deck;
