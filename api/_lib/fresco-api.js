@@ -26164,6 +26164,20 @@ var PRESET_REACTIONS = [
 var ZR_D0 = -122.5;
 var ZR_FNRNG = 0.746;
 var POINT_CHARGE_RC = 1e-4;
+var SHAPE_TO_FRESCO = {
+  "woods-saxon": 0,
+  "woods-saxon-squared": 1,
+  gaussian: 2,
+  yukawa: 3,
+  exponential: 4
+};
+var FRESCO_TO_SHAPE = [
+  "woods-saxon",
+  "woods-saxon-squared",
+  "gaussian",
+  "yukawa",
+  "exponential"
+];
 var SUPERSCRIPT_DIGITS = {
   "\u2070": "0",
   "\xB9": "1",
@@ -26221,6 +26235,9 @@ function groupTransfers(config2) {
 function statesOfPartition(config2, partitionId) {
   return config2.states.filter((s) => s.partitionId === partitionId);
 }
+function kpOf(config2, index) {
+  return config2.potentials[index]?.kp ?? index + 1;
+}
 function generateFrescoDeck(config2) {
   const lines = [];
   const partitions = config2.partitions;
@@ -26244,7 +26261,9 @@ function generateFrescoDeck(config2) {
     (list, pi) => list.forEach((s, si) => stateLocation.set(s.id, { partition: pi + 1, index: si + 1 }))
   );
   const transfers = config2.couplings.filter((c) => c.couplingType === "transfer-dwba");
+  const captures = config2.couplings.filter((c) => c.couplingType === "radiative-capture");
   const inelastic = config2.couplings.filter((c) => c.couplingType === "inelastic-multipole");
+  const hasFiniteRange = transfers.some((c) => c.transferKind === 7);
   lines.push(toAscii(config2.title || "FRESCO Calculation").slice(0, 80));
   lines.push("NAMELIST");
   const maxSpin = Math.max(
@@ -26252,109 +26271,268 @@ function generateFrescoDeck(config2) {
     ...partitionStates.flat().map((s) => Math.abs(s.projectileSpin) + Math.abs(s.targetSpin))
   );
   const projectileSpin = partitions[0]?.projectile.spin ?? 0;
-  const hcm = stableStepSize(config2);
+  const hcm = config2.hcmAsWritten ? config2.dr : stableStepSize(config2);
   if (hcm !== config2.dr) {
     lines.push(`! hcm reduced from ${num(config2.dr)} to ${num(hcm)} fm: FRESCO requires hcm * k < 0.2`);
   }
-  const iblock = inelastic.length > 0 ? partitionStates[0]?.length ?? 0 : 0;
+  const autoIblock = inelastic.length > 0 ? partitionStates[0]?.length ?? 0 : 0;
+  const iblockPart = config2.iblock !== void 0 ? ` iblock=${Math.round(config2.iblock)}` : autoIblock > 1 ? ` iblock=${autoIblock}` : "";
+  const iter = config2.iter !== void 0 ? Math.max(0, Math.round(config2.iter)) : transfers.length > 0 || captures.length > 0 ? 1 : 0;
+  const hasRasym = config2.rasym !== void 0 && config2.rasym !== 0;
+  const rmatchVal = hasRasym ? -Math.abs(config2.rmatch) : config2.rmatch;
+  const rintpVal = hasFiniteRange ? config2.rintp ?? 0.5 : config2.rintp;
+  const nlFields = [];
+  if (hasFiniteRange) {
+    nlFields.push(`hnl=${num(config2.hnl ?? 0.1)}`, `rnl=${num(config2.rnl ?? 20)}`, `centre=${num(config2.centre ?? 0)}`);
+  } else {
+    if (config2.hnl !== void 0) nlFields.push(`hnl=${num(config2.hnl)}`);
+    if (config2.rnl !== void 0) nlFields.push(`rnl=${num(config2.rnl)}`);
+    if (config2.centre !== void 0) nlFields.push(`centre=${num(config2.centre)}`);
+  }
+  const jumpCount = Math.min(6, config2.jump?.length ?? 0);
+  const jumpLine = jumpCount > 0 ? `     jbord(1:${jumpCount})=${Array.from({ length: jumpCount }, (_, i) => num(config2.jbord?.[i] ?? 0)).join(" ")} jump(1:${jumpCount})=${config2.jump.slice(0, jumpCount).map((v) => num(Math.max(1, Math.round(v)))).join(" ")}` : null;
   const fresco = [
-    ` &FRESCO hcm=${num(hcm)} rmatch=${num(config2.rmatch)}`,
-    `     jtmin=0.0 jtmax=${num(config2.lmax + maxSpin)} absend=-1`,
+    ` &FRESCO hcm=${num(hcm)} rmatch=${num(rmatchVal)}${rintpVal !== void 0 ? ` rintp=${num(rintpVal)}` : ""}${hasRasym ? ` rasym=${num(config2.rasym)}` : ""}`,
+    ...nlFields.length > 0 ? [`     ${nlFields.join(" ")}`] : [],
+    `     jtmin=${config2.jtmin !== void 0 ? num(config2.jtmin) : "0.0"} jtmax=${num(config2.jtmax ?? config2.lmax + maxSpin)} absend=${config2.absend !== void 0 ? num(config2.absend) : "-1"}`,
+    ...jumpLine ? [jumpLine] : [],
     `     thmin=${num(config2.angleStart)} thmax=${num(config2.angleEnd)} thinc=${num(config2.angleStep)}`,
-    `     iter=${transfers.length > 0 ? 1 : 0}${iblock > 1 ? ` iblock=${iblock}` : ""} chans=1 smats=2 xstabl=1 wdisk=1${projectileSpin > 0 ? " kqmax=1" : ""}`,
+    `     iter=${iter}${iblockPart}${config2.pade ? ` pade=${config2.pade}` : ""} chans=1 smats=2 xstabl=1 wdisk=1${projectileSpin > 0 ? " kqmax=1" : ""}`,
+    ...config2.frescoExtra?.trim() ? [`     ${config2.frescoExtra.trim()}`] : [],
     `     elab(1)=${num(config2.eLab)} /   ! rmax=${num(config2.rmax)} lmax=${num(config2.lmax)}`
   ];
   lines.push(...fresco, "");
-  partitions.forEach((p, pi) => {
+  if (config2.rawPartitions !== void 0) lines.push(config2.rawPartitions);
+  else partitions.forEach((p, pi) => {
     const states = partitionStates[pi];
     lines.push(
-      ` &PARTITION namep='${nucleusName(p.projectile.name)}' massp=${num(p.projectile.massNumber)} zp=${num(p.projectile.chargeNumber)} nex=${states.length} namet='${nucleusName(p.target.name)}' masst=${num(p.target.massNumber)} zt=${num(p.target.chargeNumber)} qval=${num(p.qValue)} /   ! ${label(p.name)}`
+      ` &PARTITION namep='${nucleusName(p.projectile.name)}' massp=${num(p.projectile.massNumber)} zp=${num(p.projectile.chargeNumber)} nex=${p.hideCrossSections ? -states.length : states.length} namet='${nucleusName(p.target.name)}' masst=${num(p.target.massNumber)} zt=${num(p.target.chargeNumber)} qval=${num(p.qValue)} /   ! ${label(p.name)}`
     );
+    const gs = states[0];
+    const gsEp = gs?.projectileExcitationEnergy ?? 0;
+    const gsBandp = gs?.projectileParity ?? p.projectile.parity;
     states.forEach((s, si) => {
-      const projectile = si > 0 && s.projectileSpin === states[0].projectileSpin ? "copyp=1" : `jp=${num(s.projectileSpin)} bandp=${p.projectile.parity} ep=0`;
-      lines.push(
-        ` &STATES ${projectile} cpot=${s.potentialIndex + 1} jt=${num(s.targetSpin)} bandt=${s.parity} et=${num(s.excitationEnergy)} /   ! ${label(s.name)}`
-      );
+      const ep = s.projectileExcitationEnergy ?? 0;
+      const bandp = s.projectileParity ?? p.projectile.parity;
+      const sameProj = si > 0 && ep === gsEp && s.projectileSpin === gs.projectileSpin && bandp === gsBandp;
+      const sameTarg = si > 0 && s.excitationEnergy === gs.excitationEnergy && s.targetSpin === gs.targetSpin && s.parity === gs.parity;
+      const projectile = sameProj ? "copyp=1" : `jp=${num(s.projectileSpin)} bandp=${bandp} ep=${num(ep)}`;
+      const target = !sameProj && sameTarg ? "copyt=1" : `jt=${num(s.targetSpin)} bandt=${s.parity} et=${num(s.excitationEnergy)}`;
+      lines.push(` &STATES ${projectile} cpot=${kpOf(config2, s.potentialIndex)} ${target} /   ! ${label(s.name)}`);
     });
   });
   lines.push(" &partition /", "");
   config2.potentials.forEach((pot, idx) => {
-    const kp = idx + 1;
-    const user = partitionStates.findIndex((list) => list.some((s) => s.potentialIndex === idx));
-    const at = partitions[user]?.target.massNumber ?? Math.min(...partitions.map((p) => p.target.massNumber));
-    const shape = pot.type === "gaussian" ? 2 : pot.type === "yukawa" ? 3 : 0;
-    const rc = pot.rc > 0 ? pot.rc : POINT_CHARGE_RC;
-    const target = partitions[user]?.target;
-    const betaByMultipole = /* @__PURE__ */ new Map();
-    for (const c of inelastic) {
-      const from = config2.states.find((s) => s.id === c.fromStateId);
-      if (target && from?.potentialIndex === idx && c.lambda >= 1 && c.lambda <= 7) betaByMultipole.set(c.lambda, c.beta);
-    }
-    if (betaByMultipole.size === 0) {
-      lines.push(
-        ` &pot kp=${kp}${shape ? ` shape=${shape}` : ""} at=${num(at)} ap=0 rc=${num(rc)} v=${num(pot.V0)} rv=${num(pot.r0)} av=${num(pot.a0)} w=${num(pot.W0)} rw=${num(pot.rw)} aw=${num(pot.aw)} wd=${num(pot.Wd)} wdr=${num(pot.rd)} wda=${num(pot.ad)} vso=${num(pot.Vso)} rso=${num(pot.rso)} aso=${num(pot.aso)} /   ! ${label(pot.name)}`
-      );
+    const kp = kpOf(config2, idx);
+    if (pot.rawCards?.length) {
+      lines.push(...pot.rawCards);
       return;
     }
-    const deformations = (lengthOf) => {
+    const user = partitionStates.findIndex((list) => list.some((s) => s.potentialIndex === idx));
+    const bsUsers = config2.boundStates.filter((b) => b.potentialIndex === idx);
+    const projBoundOnly = user < 0 && bsUsers.length > 0 && bsUsers.every((b) => b.side === "projectile");
+    const at = partitions[user]?.target.massNumber ?? (projBoundOnly ? Math.min(...partitions.map((p) => p.projectile.massNumber).filter((m) => m > 0)) || 1 : Math.min(...partitions.map((p) => p.target.massNumber)));
+    const shape = SHAPE_TO_FRESCO[pot.type] ?? 0;
+    const atOut = pot.radiusAt ?? at;
+    const apOut = pot.radiusAp ?? 0;
+    const radiusSum = Math.cbrt(atOut) + Math.cbrt(apOut);
+    const rc = pot.rc > 0 ? pot.rc : POINT_CHARGE_RC;
+    const partUser = partitions[user];
+    const targetBetaByMultipole = /* @__PURE__ */ new Map();
+    const projBetaByMultipole = /* @__PURE__ */ new Map();
+    for (const c of inelastic) {
+      const from = config2.states.find((s) => s.id === c.fromStateId);
+      if (partUser && from?.potentialIndex === idx && c.lambda >= 1 && c.lambda <= 7) {
+        if (c.excitationSide === "projectile") projBetaByMultipole.set(c.lambda, c.beta);
+        else targetBetaByMultipole.set(c.lambda, c.beta);
+      }
+    }
+    const vd = pot.Vd ?? 0;
+    const vdr = pot.vdr ?? pot.rd;
+    const vda = pot.vda ?? pot.ad;
+    const vsoi = pot.Vsoi ?? 0;
+    const rsoi = pot.rsoi ?? pot.rso;
+    const asoi = pot.asoi ?? pot.aso;
+    const vtso = pot.VsoTarget ?? 0;
+    const rtso = pot.rsoTarget ?? pot.rso;
+    const atso = pot.asoTarget ?? pot.aso;
+    const vtsoi = pot.VsoiTarget ?? 0;
+    const rtsoi = pot.rsoiTarget ?? rtso;
+    const atsoi = pot.asoiTarget ?? atso;
+    const hasRealSurf = vd !== 0;
+    const hasImagSo = vsoi !== 0;
+    const hasTargetSo = vtso !== 0 || vtsoi !== 0;
+    const shaped = shape ? ` shape=${shape}` : "";
+    const targetSoCard = () => ` &pot kp=${kp} type=4${shaped} ${vtsoi !== 0 ? `p(1:7)= ${[vtso, rtso, atso, vtsoi, rtsoi, atsoi, 0].map(num).join(" ")}` : `p(1:3)= ${[vtso, rtso, atso].map(num).join(" ")}`} /`;
+    if (targetBetaByMultipole.size === 0 && projBetaByMultipole.size === 0) {
+      const realSurfStr = hasRealSurf ? ` vd=${num(vd)} vdr=${num(vdr)} vda=${num(vda)}` : "";
+      const imagSoStr = hasImagSo ? ` vsoi=${num(vsoi)} rsoi=${num(rsoi)} asoi=${num(asoi)}` : "";
+      lines.push(
+        ` &pot kp=${kp}${shaped} at=${num(atOut)} ap=${num(apOut)} rc=${num(rc)}${pot.ac ? ` ac=${num(pot.ac)}` : ""} v=${num(pot.V0)} rv=${num(pot.r0)} av=${num(pot.a0)} w=${num(pot.W0)} rw=${num(pot.rw)} aw=${num(pot.aw)}${realSurfStr} wd=${num(pot.Wd)} wdr=${num(pot.rd)} wda=${num(pot.ad)} vso=${num(pot.Vso)} rso=${num(pot.rso)} aso=${num(pot.aso)}${imagSoStr} /   ! ${label(pot.name)}`
+      );
+      if (hasTargetSo) lines.push(targetSoCard());
+      return;
+    }
+    const deformations = (map, lengthOf) => {
       const p = [0, 0, 0, 0, 0, 0, 0];
-      for (const [lambda, beta] of betaByMultipole) p[lambda - 1] = lengthOf(lambda, beta);
+      for (const [lambda, beta] of map) p[lambda - 1] = lengthOf(lambda, beta);
       return `p(1:7)= ${p.map(num).join(" ")}`;
     };
-    const radius = pot.r0 * Math.cbrt(target.massNumber);
-    const coulombRadius = (pot.rc || pot.r0) * Math.cbrt(target.massNumber);
+    const target = partUser.target;
+    const projectile = partUser.projectile;
+    const radius = pot.r0 * radiusSum;
+    const coulombRadius = (pot.rc || pot.r0) * radiusSum;
+    const projRadius = pot.r0 * Math.cbrt(projectile.massNumber);
+    const projCoulombRadius = (pot.rc || pot.r0) * Math.cbrt(projectile.massNumber);
     const card = (body) => ` &pot kp=${kp} ${body} /`;
-    lines.push(`${card(`type=0 p(1:3)= ${num(at)} 0 ${num(rc)}`)}   ! ${label(pot.name)}`);
-    if (target.chargeNumber > 0) {
-      lines.push(card(`type=11 ${deformations((l, b) => 3 * target.chargeNumber * b * Math.pow(coulombRadius, l) / (4 * Math.PI))}`));
+    lines.push(`${card(`type=0 p(1:${pot.ac ? 4 : 3})= ${num(atOut)} ${num(apOut)} ${num(rc)}${pot.ac ? ` ${num(pot.ac)}` : ""}`)}   ! ${label(pot.name)}`);
+    if (projBetaByMultipole.size > 0 && projectile.chargeNumber > 0) {
+      lines.push(
+        card(`type=10 ${deformations(projBetaByMultipole, (l, b) => 3 * projectile.chargeNumber * b * Math.pow(projCoulombRadius, l) / (4 * Math.PI))}`)
+      );
     }
-    const shaped = shape ? ` shape=${shape}` : "";
-    const nuclear = card(`type=11 ${deformations((_, b) => b * radius)}`);
+    if (targetBetaByMultipole.size > 0 && target.chargeNumber > 0) {
+      lines.push(
+        card(`type=11 ${deformations(targetBetaByMultipole, (l, b) => 3 * target.chargeNumber * b * Math.pow(coulombRadius, l) / (4 * Math.PI))}`)
+      );
+    }
+    const nuclearDeforms = [];
+    if (projBetaByMultipole.size > 0) nuclearDeforms.push(card(`type=10 ${deformations(projBetaByMultipole, (_, b) => b * projRadius)}`));
+    if (targetBetaByMultipole.size > 0) nuclearDeforms.push(card(`type=11 ${deformations(targetBetaByMultipole, (_, b) => b * radius)}`));
     if (pot.V0 !== 0 || pot.W0 !== 0) {
-      lines.push(card(`type=1${shaped} p(1:7)= ${[pot.V0, pot.r0, pot.a0, pot.W0, pot.rw, pot.aw, 0].map(num).join(" ")}`), nuclear);
+      lines.push(card(`type=1${shaped} p(1:7)= ${[pot.V0, pot.r0, pot.a0, pot.W0, pot.rw, pot.aw, 0].map(num).join(" ")}`), ...nuclearDeforms);
     }
-    if (pot.Wd !== 0) {
-      lines.push(card(`type=2${shaped} p(1:7)= ${[0, 0, 0, pot.Wd, pot.rd, pot.ad, 0].map(num).join(" ")}`), nuclear);
+    if (hasRealSurf || pot.Wd !== 0) {
+      lines.push(
+        card(`type=2${shaped} p(1:7)= ${[vd, hasRealSurf ? vdr : 0, hasRealSurf ? vda : 0, pot.Wd, pot.rd, pot.ad, 0].map(num).join(" ")}`),
+        ...nuclearDeforms
+      );
     }
-    if (pot.Vso !== 0) {
-      lines.push(card(`type=3${shaped} p(1:3)= ${[pot.Vso, pot.rso, pot.aso].map(num).join(" ")}`));
+    if (pot.Vso !== 0 || hasImagSo) {
+      lines.push(
+        card(
+          `type=3${shaped} ${hasImagSo ? `p(1:7)= ${[pot.Vso, pot.rso, pot.aso, vsoi, rsoi, asoi, 0].map(num).join(" ")}` : `p(1:3)= ${[pot.Vso, pot.rso, pot.aso].map(num).join(" ")}`}`
+        )
+      );
     }
+    if (hasTargetSo) lines.push(targetSoCard());
   });
   lines.push(" &pot /", "");
-  const transferPartitions = transfers.map((c) => {
+  if (config2.rawTail !== void 0) {
+    lines.push(config2.rawTail, "");
+    return lines.join("\n");
+  }
+  const interPairs = [...transfers, ...captures].map((c) => {
     const from = stateLocation.get(c.fromStateId);
     const to = stateLocation.get(c.toStateId);
     if (!from || !to || from.partition === to.partition) return null;
-    const fromTarget = partitions[from.partition - 1].target.massNumber;
-    const toTarget = partitions[to.partition - 1].target.massNumber;
-    return toTarget >= fromTarget ? { coupling: c, core: from, composite: to } : { coupling: c, core: to, composite: from };
+    const fromTarg = partitions[from.partition - 1].target.massNumber;
+    const toTarg = partitions[to.partition - 1].target.massNumber;
+    const fromProj = partitions[from.partition - 1].projectile.massNumber;
+    const toProj = partitions[to.partition - 1].projectile.massNumber;
+    const targetPair = toTarg >= fromTarg ? { core: from, composite: to } : { core: to, composite: from };
+    const projPair = toProj >= fromProj ? { core: from, composite: to } : { core: to, composite: from };
+    return { coupling: c, targetPair, projPair };
   }).filter((t) => t !== null);
+  const pairByCoupling = new Map(interPairs.map((t) => [t.coupling.id, t]));
+  const transferPairs = interPairs.filter((t) => t.coupling.couplingType === "transfer-dwba");
   const boundStateIndex = (coupling, idx) => {
     const chosen = config2.boundStates.findIndex((b) => b.id === coupling.boundStateId);
     return chosen >= 0 ? chosen : Math.min(idx, config2.boundStates.length - 1);
   };
   config2.boundStates.forEach((bs, idx) => {
-    const user = transferPartitions.find((t, ti) => boundStateIndex(t.coupling, ti) === idx) ?? transferPartitions[0];
-    const ic1 = user?.core.partition ?? 1;
-    const ic2 = user?.composite.partition ?? Math.min(2, partitions.length);
+    const user = interPairs.find((t) => t.coupling.boundStateId === bs.id || t.coupling.projectileBoundStateId === bs.id) ?? transferPairs.find((t, ti) => boundStateIndex(t.coupling, ti) === idx) ?? interPairs[0];
+    const side = bs.side ?? "target";
+    const pair = side === "projectile" ? user?.projPair : user?.targetPair;
+    const ic1 = pair?.core.partition ?? 1;
+    const ic2 = pair?.composite.partition ?? Math.min(2, partitions.length);
+    const inVal = side === "projectile" ? 1 : 2;
+    const sn = bs.valenceSpin ?? 0.5;
     lines.push(
-      ` &overlap kn1=${idx + 1} ic1=${ic1} ic2=${ic2} in=2 kind=0 nn=${bs.nodes + 1} l=${bs.orbitalL} sn=0.5 j=${num(bs.totalJ)} kbpot=${bs.potentialIndex + 1} be=${num(bs.bindingEnergy)} isc=${bs.searchV0 ? 1 : 0} /   ! ${label(bs.name)}`
+      ` &overlap kn1=${idx + 1} ic1=${ic1} ic2=${ic2} in=${inVal} kind=0 nn=${bs.nodes + 1} l=${bs.orbitalL} sn=${num(sn)} j=${num(bs.totalJ)} kbpot=${kpOf(config2, bs.potentialIndex)} be=${num(bs.bindingEnergy)} isc=${bs.searchV0 ? 1 : 0} /   ! ${label(bs.name)}`
     );
   });
   lines.push(" &overlap /", "");
+  const emitCfps = (entries) => {
+    const seen = /* @__PURE__ */ new Set();
+    const unique = entries.filter((e) => {
+      const key = `${e.inAbs}:${e.ib}:${e.ia}:${e.kn}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    unique.forEach((e, ci) => {
+      const inSign = ci === unique.length - 1 ? -e.inAbs : e.inAbs;
+      lines.push(`   &cfp in=${inSign} ib=${e.ib} ia=${e.ia} kn=${e.kn} a=${num(e.a)} /`);
+    });
+  };
   for (const group of groupTransfers(config2)) {
-    const first = transferPartitions.find((t) => t.coupling.id === group[0].id);
+    const first = pairByCoupling.get(group[0].id);
     if (!first || config2.boundStates.length === 0) continue;
     const from = stateLocation.get(first.coupling.fromStateId);
     const to = stateLocation.get(first.coupling.toStateId);
-    lines.push(` &coupling icto=${to.partition} icfrom=${from.partition} kind=5 p1=${ZR_D0} p2=${ZR_FNRNG} /`);
-    group.forEach((coupling, gi) => {
-      const t = transferPartitions.find((x) => x.coupling.id === coupling.id);
-      const kn = boundStateIndex(coupling, transferPartitions.indexOf(t)) + 1;
-      const amplitude = Math.sqrt(Math.max(0, coupling.spectroscopicFactor));
-      const inSign = gi === group.length - 1 ? -2 : 2;
-      lines.push(`   &cfp in=${inSign} ib=${t.composite.index} ia=${t.core.index} kn=${kn} a=${num(amplitude)} /`);
+    const kind = first.coupling.transferKind ?? 5;
+    if (kind === 5) {
+      lines.push(
+        ` &coupling icto=${to.partition} icfrom=${from.partition} kind=5 p1=${num(first.coupling.d0 ?? ZR_D0)} p2=${num(first.coupling.fnrng ?? ZR_FNRNG)} /`
+      );
+    } else if (kind === 6) {
+      const extra = first.coupling.fnrng !== void 0 ? ` ip3=1 p2=${num(first.coupling.fnrng)}` : "";
+      lines.push(` &coupling icto=${to.partition} icfrom=${from.partition} kind=6${extra} /`);
+    } else {
+      const ip1 = first.coupling.postPrior ?? 0;
+      const ip2 = first.coupling.remnant ?? 0;
+      const ip3 = first.coupling.corePotentialIndex !== void 0 ? kpOf(config2, first.coupling.corePotentialIndex) : 0;
+      lines.push(` &coupling icto=${to.partition} icfrom=${from.partition} kind=7 ip1=${ip1} ip2=${ip2} ip3=${ip3} /`);
+    }
+    const cfps = [];
+    group.forEach((coupling) => {
+      const t = pairByCoupling.get(coupling.id);
+      const tPos = transferPairs.indexOf(t);
+      const kn = boundStateIndex(coupling, tPos) + 1;
+      if ((kind === 6 || kind === 7) && coupling.projectileBoundStateId) {
+        const pbsIdx = config2.boundStates.findIndex((b) => b.id === coupling.projectileBoundStateId);
+        if (pbsIdx >= 0 && pbsIdx + 1 !== kn) {
+          const pAmp = (coupling.projectileAmplitudeSign ?? 1) * Math.sqrt(Math.max(0, coupling.projectileSpectroscopicFactor ?? 1));
+          cfps.push({ inAbs: 1, ib: t.projPair.composite.index, ia: t.projPair.core.index, kn: pbsIdx + 1, a: pAmp });
+        }
+      }
+      const bs = config2.boundStates[kn - 1];
+      const inAbs = bs?.side === "projectile" ? 1 : 2;
+      const pair = inAbs === 1 ? t.projPair : t.targetPair;
+      const amplitude = (coupling.amplitudeSign ?? 1) * Math.sqrt(Math.max(0, coupling.spectroscopicFactor));
+      cfps.push({ inAbs, ib: pair.composite.index, ia: pair.core.index, kn, a: amplitude });
     });
+    emitCfps(cfps);
+  }
+  const captureGroups = /* @__PURE__ */ new Map();
+  for (const c of captures) {
+    const t = pairByCoupling.get(c.id);
+    if (!t) continue;
+    const from = stateLocation.get(c.fromStateId);
+    const to = stateLocation.get(c.toStateId);
+    const key = `${from.partition}>${to.partition}`;
+    captureGroups.set(key, [...captureGroups.get(key) ?? [], c]);
+  }
+  for (const group of captureGroups.values()) {
+    if (config2.boundStates.length === 0) continue;
+    const first = group[0];
+    const from = stateLocation.get(first.fromStateId);
+    const to = stateLocation.get(first.toStateId);
+    const lambda = Math.max(1, Math.round(first.lambda || 1));
+    const ip1 = first.emExactMultipole ? -lambda : lambda;
+    const ip2 = first.emMode ?? 1;
+    const ip4 = first.emCaptureType ?? 0;
+    const gProj = first.gFactorProj !== void 0 ? ` p1=${num(first.gFactorProj)}` : "";
+    const gTarg = first.gFactorTarg !== void 0 ? ` p2=${num(first.gFactorTarg)}` : "";
+    lines.push(` &coupling icto=${to.partition} icfrom=${from.partition} kind=2 ip1=${ip1} ip2=${ip2} ip3=0${ip4 !== 0 ? ` ip4=${ip4}` : ""}${gProj}${gTarg} /`);
+    const cfps = group.map((c) => {
+      const t = pairByCoupling.get(c.id);
+      const kn = boundStateIndex(c, 0) + 1;
+      const amplitude = (c.amplitudeSign ?? 1) * Math.sqrt(Math.max(0, c.spectroscopicFactor));
+      return { inAbs: 2, ib: t.targetPair.composite.index, ia: t.targetPair.core.index, kn, a: amplitude };
+    });
+    emitCfps(cfps);
   }
   lines.push(" &coupling /", "");
   return lines.join("\n");
@@ -26451,6 +26629,64 @@ function potentialCards(deckText, kp) {
   }
   return cards;
 }
+var COMBINED_POT_KEYS = {
+  coulomb: [["at"], ["ap"], ["rc"], ["ac"]],
+  volume: [["v"], ["rv", "r0", "vr0"], ["av", "a"], ["w"], ["rw", "wr0", "r0w"], ["aw", "wa"]],
+  surface: [["vd"], ["vdr"], ["vda"], ["wd"], ["wdr", "wdr0"], ["wda", "awd"]],
+  spinorbit: [["vso"], ["rso", "rso0"], ["aso"], ["vsoi"], ["rsoi"], ["asoi"]]
+};
+function setNamelistValue(body, keys, value) {
+  for (const key of keys) {
+    const pattern = new RegExp(`(^|[\\s,])(${key})\\s*=\\s*[^\\s,/]+`, "i");
+    if (pattern.test(body)) return body.replace(pattern, `$1$2=${num(value)}`);
+  }
+  return `${body.replace(/\s+$/, "")} ${keys[0]}=${num(value)} `;
+}
+function patchDeckPotential(deck, kp, card, col, value) {
+  for (const g of readNamelistGroups(deck)) {
+    if (g.name !== "pot" || Math.abs(nlNumber(g, ["kp"], 0)) !== kp) continue;
+    const groupText = deck.slice(g.start, g.end + 1);
+    if (!potentialCards(groupText, kp).includes(card)) continue;
+    let body = deck.slice(g.start, g.end);
+    const params = nlParams(g);
+    const combined = !g.values.has("type") && params.every((p) => p === 0);
+    if (combined) {
+      const keys = COMBINED_POT_KEYS[card]?.[col - 1];
+      if (!keys) return deck;
+      body = setNamelistValue(body, keys, value);
+    } else {
+      const range = body.match(/(^|[\s,])p\s*\(\s*(\d+)\s*:\s*(\d+)\s*\)\s*=\s*((?:[-+\d.eEdD]+[\s,]*)+)/i);
+      if (range && col >= Number(range[2]) && col <= Number(range[3])) {
+        const nums = range[4].trim().split(/[\s,]+/);
+        nums[col - Number(range[2])] = num(value);
+        body = body.replace(range[0], `${range[1]}p(${range[2]}:${range[3]})= ${nums.join(" ")} `);
+      } else {
+        body = setNamelistValue(body, [`p${col}`, `p\\(${col}\\)`], value);
+      }
+    }
+    return deck.slice(0, g.start) + body + deck.slice(g.end);
+  }
+  return deck;
+}
+function patchDeckFresco(deck, keys, value) {
+  const g = readNamelistGroups(deck).find((x) => x.name === "fresco");
+  if (!g) return deck;
+  const body = deck.slice(g.start, g.end);
+  for (const key of keys) {
+    const pattern = new RegExp(`(^|[\\s,])(${key.replace(/[()]/g, "\\$&")})\\s*=\\s*[^\\s,/]+`, "i");
+    if (pattern.test(body)) return deck.slice(0, g.start) + body.replace(pattern, `$1$2=${num(value)}`) + deck.slice(g.end);
+  }
+  return `${deck.slice(0, g.end).replace(/\s+$/, "")} ${keys[0]}=${num(value)} ${deck.slice(g.end)}`;
+}
+function deckFrescoNumber(deck, keys, fallback) {
+  const g = readNamelistGroups(deck).find((x) => x.name === "fresco");
+  return g ? nlNumber(g, keys, fallback) : fallback;
+}
+function patchDeckCfp(deck, n, amplitude) {
+  const g = readNamelistGroups(deck).filter((x) => x.name === "cfp" && x.values.size > 0)[n - 1];
+  if (!g) return deck;
+  return deck.slice(0, g.start) + setNamelistValue(deck.slice(g.start, g.end), ["a"], amplitude) + deck.slice(g.end);
+}
 function nlParams(group) {
   const p = [0, 0, 0, 0, 0, 0, 0];
   for (const [key, vals] of group.values) {
@@ -26473,8 +26709,110 @@ function commentNumber(comment, key) {
   const m = new RegExp(`\\b${key}\\s*=\\s*([-+0-9.eE]+)`).exec(comment);
   return m ? parseFloat(m[1]) : void 0;
 }
+function nlArray(group, name, maxLen) {
+  const arr = [];
+  for (const [key, vals] of group.values) {
+    const nums = vals.map((v) => parseFloat(v.replace(/[dD]/, "e"))).filter((n) => !isNaN(n));
+    if (key === name) {
+      nums.slice(0, maxLen).forEach((n, i) => {
+        arr[i] = n;
+      });
+    } else {
+      const m = new RegExp(`^${name}\\((\\d+)(?::(\\d+))?\\)$`).exec(key);
+      if (m) {
+        const start = parseInt(m[1], 10) - 1;
+        nums.forEach((n, k) => {
+          const idx = start + k;
+          if (idx >= 0 && idx < maxLen) arr[idx] = n;
+        });
+      }
+    }
+  }
+  return arr;
+}
+var FRESCO_MODELLED_KEYS = /^(hcm|rmatch|rintp|hnl|rnl|centre|rasym|jtmin|jtmax|absend|thmin|thmax|thinc|iter|iblock|pade|chans|xstabl|wdisk|kqmax|elab|elab\(1\)|(jbord|jump)(\(.*\))?)$/;
+var COMBINED_POT_FORM_KEYS = /* @__PURE__ */ new Set(["kp", "type", "shape", "at", "ap", "rc", "ac", "v", "rv", "av", "w", "rw", "aw", "vd", "vdr", "vda", "wd", "wdr", "wda", "vso", "rso", "aso", "vsoi", "rsoi", "asoi"]);
+function potCardExpressible(g, typesSeen, shapes) {
+  const rawKp = nlNumber(g, ["kp"], 1);
+  if (rawKp < 0) return false;
+  const kp = rawKp;
+  const shape = Math.round(nlNumber(g, ["shape"], 0));
+  const keys = [...g.values.keys()];
+  const combined = keys.some((k) => COMBINED_POT_FORM_KEYS.has(k) && !["kp", "type", "shape"].includes(k));
+  if (combined) {
+    if (!keys.every((k) => COMBINED_POT_FORM_KEYS.has(k) || /^def[pt]\(\d+\)$/.test(k))) return false;
+    if (shape < 0 || shape > 4) return false;
+    if (!shapes.has(kp)) shapes.set(kp, /* @__PURE__ */ new Set());
+    shapes.get(kp).add(shape);
+    return shapes.get(kp).size === 1;
+  }
+  const type = Math.round(nlNumber(g, ["type"], 0));
+  if (![0, 1, 2, 3, 4, 10, 11].includes(type)) return false;
+  if (!keys.every((k) => ["kp", "type", "shape"].includes(k) || /^p(\d|\(\d+(:\d+)?\))$/.test(k))) return false;
+  if (type >= 10) return !g.values.has("shape");
+  if ((nlParams(g)[6] ?? 0) !== 0) return false;
+  if (!typesSeen.has(kp)) typesSeen.set(kp, /* @__PURE__ */ new Set());
+  if (typesSeen.get(kp).has(type)) return false;
+  typesSeen.get(kp).add(type);
+  if (type === 0) return true;
+  if (shape !== 0) return false;
+  if (!shapes.has(kp)) shapes.set(kp, /* @__PURE__ */ new Set());
+  shapes.get(kp).add(shape);
+  return shapes.get(kp).size === 1;
+}
+function partitionsExpressible(groups) {
+  for (const g of groups) {
+    if (g.values.size === 0) continue;
+    const keys = [...g.values.keys()];
+    if (g.name === "partition") {
+      if (!keys.every((k) => ["namep", "massp", "zp", "nex", "pwf", "namet", "masst", "zt", "qval"].includes(k))) return false;
+      if (g.values.has("pwf") && !/^\.?t/i.test(nlString(g, "pwf", "T"))) return false;
+    } else if (g.name === "states") {
+      if (!keys.every((k) => ["jp", "copyp", "ptyp", "bandp", "ep", "cpot", "jt", "copyt", "ptyt", "bandt", "et"].includes(k))) return false;
+      const copyp = nlNumber(g, ["copyp"], 0);
+      const copyt = nlNumber(g, ["copyt"], 0);
+      if (copyp > 1 || copyt > 1 || copyp < 0 || copyt < 0) return false;
+      if (!copyp && Math.abs(nlNumber(g, ["bandp", "ptyp"], 1)) !== 1) return false;
+      if (!copyt && Math.abs(nlNumber(g, ["bandt", "ptyt"], 1)) !== 1) return false;
+    }
+  }
+  return true;
+}
+function tailExpressible(groups) {
+  const only = (g, keys) => [...g.values.keys()].every((k) => keys.includes(k));
+  const n = (g, k, d = 0) => nlNumber(g, [k], d);
+  let kind = 0;
+  for (const g of groups) {
+    if (g.values.size === 0) continue;
+    if (g.name === "overlap") {
+      if (!only(g, ["kn1", "kn2", "ic1", "ic2", "in", "kind", "ch1", "nn", "l", "sn", "j", "ia", "ib", "kbpot", "krpot", "be", "isc", "ipc", "nfl", "nam", "ampl"])) return false;
+      if (n(g, "kind") !== 0 || ![0, n(g, "kn1")].includes(n(g, "kn2")) || n(g, "krpot") !== 0 || n(g, "ipc") !== 0 || n(g, "nfl") !== 0) return false;
+      if (n(g, "ia") !== 0 || n(g, "ib") !== 0 || ![0, 1].includes(n(g, "isc", 0)) || nlString(g, "ch1", " ").trim() !== "") return false;
+      if (n(g, "nam") !== 0 && n(g, "ampl", 1) !== 1) return false;
+    } else if (g.name === "coupling") {
+      kind = n(g, "kind");
+      if (kind === 5 || kind === 6) {
+        if (!only(g, ["icto", "icfrom", "kind", "ip1", "ip2", "ip3", "p1", "p2"])) return false;
+      } else if (kind === 7) {
+        if (!only(g, ["icto", "icfrom", "kind", "ip1", "ip2", "ip3"])) return false;
+      } else if (kind === 2) {
+        if (!only(g, ["icto", "icfrom", "kind", "ip1", "ip2", "ip3", "ip4", "p1", "p2"])) return false;
+      } else return false;
+    } else if (g.name === "cfp") {
+      if (!only(g, ["in", "ib", "ia", "kn", "a"])) return false;
+    } else return false;
+  }
+  return true;
+}
+function namelistToken(v) {
+  if (/^[-+]?(\d+\.?\d*|\.\d+)([eEdD][-+]?\d+)?$/.test(v) || /^\.?(t|f|true|false)\.?$/i.test(v) || /^\d+\*/.test(v)) return v;
+  return `'${v.replace(/'/g, "''")}'`;
+}
 function parseFrescoDeck(deckText) {
   const text = deckText.replace(/\r\n?/g, "\n");
+  if (/^\s*[Cc]/.test(text.split("\n")[1] ?? "")) {
+    throw new Error('This is CDCC front-end input (line 2 starts with "C"). The form cannot show it, but it runs exactly as written from the Input deck tab.');
+  }
   const firstLine = text.split("\n").find((l) => l.trim().length > 0) ?? "";
   let title = firstLine.trim().startsWith("&") ? "Imported FRESCO Calculation" : firstLine.trim().replace(/^'|'$/g, "");
   if (!title) title = "Imported FRESCO Calculation";
@@ -26486,6 +26824,21 @@ function parseFrescoDeck(deckText) {
   let angleEnd = 180;
   let angleStep = 1;
   let eLab = 25;
+  let parsedIter;
+  let parsedIblock;
+  let pade;
+  let rintp;
+  let hnl;
+  let rnl;
+  let centre;
+  let rasym;
+  let jtmin;
+  let absend;
+  let deckJtmax;
+  let deckKqmax;
+  const frescoExtras = [];
+  let jbord;
+  let jump;
   const partitions = [];
   const states = [];
   const potentials = [];
@@ -26495,9 +26848,15 @@ function parseFrescoDeck(deckText) {
   const potByKp = /* @__PURE__ */ new Map();
   const potScale = /* @__PURE__ */ new Map();
   const deformations = [];
-  const lastCardType = /* @__PURE__ */ new Map();
+  const lastBaseCardType = /* @__PURE__ */ new Map();
+  const rawPotCards = /* @__PURE__ */ new Map();
+  const rawOnlyKp = /* @__PURE__ */ new Set();
+  const potTypesSeen = /* @__PURE__ */ new Map();
+  const potShapes = /* @__PURE__ */ new Map();
+  let lastPotKp = 0;
   const overlapsByKn = /* @__PURE__ */ new Map();
-  let pendingTransfer = null;
+  let pending = null;
+  const rawCouplingKps = [];
   const blankPotential = (kp, name) => ({
     id: `pot${kp}`,
     name: name || `Potential ${kp}`,
@@ -26516,10 +26875,127 @@ function parseFrescoDeck(deckText) {
     aso: 0.65,
     rc: 0
   });
+  const flushPendingCoupling = () => {
+    if (!pending) return;
+    const p = pending;
+    pending = null;
+    const fromPart = partitions[p.icfrom - 1];
+    const toPart = partitions[p.icto - 1];
+    if (!fromPart || !toPart) return;
+    const fromStates = states.filter((s) => s.partitionId === fromPart.id);
+    const toStates = states.filter((s) => s.partitionId === toPart.id);
+    const stateAt = (list, idx1) => list[idx1 - 1] ?? list[0];
+    const resolveFromTo = (inAbs, ib, ia) => {
+      const fromMass = inAbs === 1 ? fromPart.projectile.massNumber : fromPart.target.massNumber;
+      const toMass = inAbs === 1 ? toPart.projectile.massNumber : toPart.target.massNumber;
+      const coreIsFrom = toMass >= fromMass;
+      const fromIdx = coreIsFrom ? ia : ib;
+      const toIdx = coreIsFrom ? ib : ia;
+      return { from: stateAt(fromStates, fromIdx), to: stateAt(toStates, toIdx) };
+    };
+    if (p.kind >= 5 && p.kind <= 7) {
+      const transferKind = p.kind;
+      if (transferKind === 5) {
+        for (const cfp of p.cfps) {
+          if (cfp.inAbs !== 2) continue;
+          const { from, to } = resolveFromTo(2, cfp.ib, cfp.ia);
+          if (!from || !to) continue;
+          couplings.push({
+            id: `c${couplings.length + 1}`,
+            fromStateId: from.id,
+            toStateId: to.id,
+            couplingType: "transfer-dwba",
+            lambda: 0,
+            beta: 0,
+            spectroscopicFactor: Number((cfp.a * cfp.a).toPrecision(6)),
+            boundStateId: `bs${cfp.kn}`,
+            transferKind: 5,
+            // FRESCO's defaults for absent p1/p2 are 0 (no finite-range correction), not the GUI's (d,p) values
+            d0: p.hasP1 ? p.p1 : 0,
+            fnrng: p.hasP2 ? p.p2 : 0,
+            ...cfp.a < 0 ? { amplitudeSign: -1 } : {}
+          });
+        }
+        return;
+      }
+      const byPair = /* @__PURE__ */ new Map();
+      for (const cfp of p.cfps) {
+        const { from, to } = resolveFromTo(cfp.inAbs, cfp.ib, cfp.ia);
+        if (!from || !to) continue;
+        const key = `${from.id}>${to.id}`;
+        let entry = byPair.get(key);
+        if (!entry) {
+          entry = { from, to, targ: [], proj: [] };
+          byPair.set(key, entry);
+        }
+        if (cfp.inAbs === 1) entry.proj.push(cfp);
+        else entry.targ.push(cfp);
+      }
+      for (const entry of byPair.values()) {
+        const count = Math.max(entry.targ.length, entry.proj.length);
+        for (let i = 0; i < count; i++) {
+          const tCfp = entry.targ[i];
+          const pCfp = entry.proj[i];
+          const primary = tCfp ?? pCfp;
+          const idx = couplings.length;
+          const coupling = {
+            id: `c${idx + 1}`,
+            fromStateId: entry.from.id,
+            toStateId: entry.to.id,
+            couplingType: "transfer-dwba",
+            lambda: 0,
+            beta: 0,
+            spectroscopicFactor: Number((primary.a * primary.a).toPrecision(6)),
+            boundStateId: `bs${primary.kn}`,
+            transferKind,
+            ...primary.a < 0 ? { amplitudeSign: -1 } : {},
+            ...transferKind === 6 && p.hasP2 ? { fnrng: p.p2 } : {},
+            ...transferKind === 7 ? {
+              postPrior: p.ip1 === 1 ? 1 : 0,
+              remnant: p.ip2 === 1 ? 1 : p.ip2 === -1 ? -1 : 0
+            } : {},
+            ...tCfp && pCfp ? {
+              projectileBoundStateId: `bs${pCfp.kn}`,
+              projectileSpectroscopicFactor: Number((pCfp.a * pCfp.a).toPrecision(6)),
+              ...pCfp.a < 0 ? { projectileAmplitudeSign: -1 } : {}
+            } : {}
+          };
+          couplings.push(coupling);
+          if (transferKind === 7 && p.ip3 > 0) {
+            rawCouplingKps.push({ couplingIndex: idx, kp: p.ip3 });
+          }
+        }
+      }
+    } else if (p.kind === 2) {
+      for (const cfp of p.cfps) {
+        const { from, to } = resolveFromTo(cfp.inAbs, cfp.ib, cfp.ia);
+        if (!from || !to) continue;
+        const emMode = [0, 1, 2, 4, 5].includes(p.ip2) ? p.ip2 : 1;
+        const emCaptureType = [0, 1, 2].includes(p.ip4) ? p.ip4 : 0;
+        couplings.push({
+          id: `c${couplings.length + 1}`,
+          fromStateId: from.id,
+          toStateId: to.id,
+          couplingType: "radiative-capture",
+          lambda: Math.max(1, Math.abs(Math.round(p.ip1)) || 1),
+          beta: 0,
+          spectroscopicFactor: Number((cfp.a * cfp.a).toPrecision(6)),
+          boundStateId: `bs${cfp.kn}`,
+          ...cfp.a < 0 ? { amplitudeSign: -1 } : {},
+          emExactMultipole: p.ip1 < 0,
+          emMode,
+          emCaptureType,
+          ...p.hasP1 ? { gFactorProj: p.p1 } : {},
+          ...p.hasP2 ? { gFactorTarg: p.p2 } : {}
+        });
+      }
+    }
+  };
   for (const g of groups) {
     if (g.name === "fresco") {
       dr = nlNumber(g, ["hcm"], dr);
-      rmatch = Math.abs(nlNumber(g, ["rmatch"], rmatch));
+      const rawRmatch = nlNumber(g, ["rmatch"], rmatch);
+      rmatch = Math.abs(rawRmatch);
       angleStart = nlNumber(g, ["thmin"], angleStart);
       angleEnd = nlNumber(g, ["thmax"], angleEnd);
       angleStep = Math.abs(nlNumber(g, ["thinc"], angleStep)) || angleStep;
@@ -26527,6 +27003,49 @@ function parseFrescoDeck(deckText) {
       const jtmax = nlNumber(g, ["jtmax"], lmax);
       lmax = commentNumber(g.comment, "lmax") ?? Math.floor(jtmax);
       rmax = commentNumber(g.comment, "rmax") ?? Math.max(rmatch + 10, rmax);
+      parsedIter = Math.round(nlNumber(g, ["iter"], 0));
+      parsedIblock = Math.round(nlNumber(g, ["iblock"], 0));
+      deckJtmax = nlNumber(g, ["jtmax"], 0);
+      deckKqmax = Math.round(nlNumber(g, ["kqmax"], 0));
+      if (!g.values.has("smats")) frescoExtras.push("smats=0");
+      if (Math.round(nlNumber(g, ["xstabl"], 0)) !== 1) frescoExtras.push(`xstabl=${Math.round(nlNumber(g, ["xstabl"], 0))}`);
+      if (nlNumber(g, ["hort"], 0) !== 0) frescoExtras.push(`wdisk=${Math.round(nlNumber(g, ["wdisk"], 0))}`);
+      if (!g.values.has("elab(1)") && !g.values.has("elab")) {
+        const firstElab = [...g.values.entries()].find(([k]) => /^elab\(1:\d+\)$/.test(k));
+        if (firstElab) eLab = parseFloat(firstElab[1][0].replace(/[dD]/, "e")) || eLab;
+      }
+      for (const [key, vals] of g.values) {
+        if (FRESCO_MODELLED_KEYS.test(key) && !(key === "rasym" && rawRmatch >= 0)) continue;
+        if (key === "smats" && nlNumber(g, ["smats"], 2) === 2) continue;
+        frescoExtras.push(`${key}=${vals.map(namelistToken).join(" ")}`);
+      }
+      if (g.values.has("pade")) {
+        const pv = Math.round(nlNumber(g, ["pade"], 0));
+        if (pv === 1 || pv === 2) pade = pv;
+      }
+      if (g.values.has("rintp")) rintp = nlNumber(g, ["rintp"], 0.5);
+      if (g.values.has("hnl")) hnl = nlNumber(g, ["hnl"], 0.1);
+      if (g.values.has("rnl")) rnl = nlNumber(g, ["rnl"], 4);
+      if (g.values.has("centre")) centre = nlNumber(g, ["centre"], 0);
+      if (g.values.has("rasym") && rawRmatch < 0) {
+        const r = nlNumber(g, ["rasym"], 0);
+        if (r !== 0) rasym = r;
+      }
+      if (g.values.has("jtmin")) {
+        const jt = nlNumber(g, ["jtmin"], 0);
+        if (jt !== 0) jtmin = jt;
+      }
+      {
+        const ab = nlNumber(g, ["absend"], 0.1);
+        if (ab !== -1) absend = ab;
+      }
+      const parsedJump = nlArray(g, "jump", 6);
+      const parsedJbord = nlArray(g, "jbord", 6);
+      const lastJump = parsedJump.reduce((acc, v, i) => v > 0 ? i : acc, -1);
+      if (lastJump >= 0) {
+        jump = Array.from({ length: lastJump + 1 }, (_, i) => Math.max(1, Math.round(parsedJump[i] || 1)));
+        jbord = Array.from({ length: lastJump + 1 }, (_, i) => parsedJbord[i] ?? 0);
+      }
     } else if (g.name === "partition" && g.values.size > 0) {
       const pIdx = partitions.length + 1;
       const namep = nlString(g, "namep", "p");
@@ -26536,17 +27055,24 @@ function parseFrescoDeck(deckText) {
         name: g.comment || `${namep} + ${namet}`,
         projectile: { name: namep, massNumber: nlNumber(g, ["massp"], 1), chargeNumber: nlNumber(g, ["zp"], 0), spin: 0, parity: 1 },
         target: { name: namet, massNumber: nlNumber(g, ["masst"], 1), chargeNumber: nlNumber(g, ["zt"], 0), spin: 0, parity: 1 },
-        qValue: nlNumber(g, ["qval"], 0)
+        qValue: nlNumber(g, ["qval"], 0),
+        ...nlNumber(g, ["nex"], 1) < 0 ? { hideCrossSections: true } : {}
       });
     } else if (g.name === "states") {
       const partition = partitions[partitions.length - 1];
       if (!partition) continue;
       const own2 = states.filter((s) => s.partitionId === partition.id);
       const previous = own2[own2.length - 1];
-      const jp = nlNumber(g, ["jp"], previous?.projectileSpin ?? 0);
-      const jt = nlNumber(g, ["jt"], previous?.targetSpin ?? 0);
-      const parityP = nlNumber(g, ["bandp", "ptyp"], 1) < 0 ? -1 : 1;
-      const parityT = nlNumber(g, ["bandt", "ptyt"], previous?.parity ?? 1) < 0 ? -1 : 1;
+      const copyp = Math.round(nlNumber(g, ["copyp"], 0));
+      const copyt = Math.round(nlNumber(g, ["copyt"], 0));
+      const pCopySrc = copyp > 0 ? own2[copyp - 1] : void 0;
+      const tCopySrc = copyt > 0 ? own2[copyt - 1] : void 0;
+      const jp = pCopySrc ? pCopySrc.projectileSpin : nlNumber(g, ["jp"], previous?.projectileSpin ?? 0);
+      const jt = tCopySrc ? tCopySrc.targetSpin : nlNumber(g, ["jt"], previous?.targetSpin ?? 0);
+      const parityP = pCopySrc ? pCopySrc.projectileParity ?? partition.projectile.parity : nlNumber(g, ["bandp", "ptyp"], 1) < 0 ? -1 : 1;
+      const parityT = tCopySrc ? tCopySrc.parity : nlNumber(g, ["bandt", "ptyt"], previous?.parity ?? 1) < 0 ? -1 : 1;
+      const ep = pCopySrc ? pCopySrc.projectileExcitationEnergy ?? 0 : nlNumber(g, ["ep"], 0);
+      const et = tCopySrc ? tCopySrc.excitationEnergy : nlNumber(g, ["et"], 0);
       if (own2.length === 0) {
         partition.projectile.spin = jp;
         partition.projectile.parity = parityP;
@@ -26557,14 +27083,26 @@ function parseFrescoDeck(deckText) {
         id: `s${states.length + 1}`,
         partitionId: partition.id,
         name: g.comment || `State ${own2.length + 1}`,
-        excitationEnergy: nlNumber(g, ["et"], 0) + nlNumber(g, ["ep"], 0),
+        excitationEnergy: et,
         projectileSpin: jp,
         targetSpin: jt,
         parity: parityT,
-        potentialIndex: Math.max(1, nlNumber(g, ["cpot", "kp"], 1)) - 1
+        // cpot=0 (FRESCO's default) means the potential numbered like this partition
+        potentialIndex: (Math.round(nlNumber(g, ["cpot", "kp"], 0)) > 0 ? Math.round(nlNumber(g, ["cpot", "kp"], 0)) : partitions.length) - 1,
+        ...ep !== 0 ? { projectileExcitationEnergy: ep } : {},
+        ...parityP !== partition.projectile.parity ? { projectileParity: parityP } : {}
       });
+    } else if (g.name === "step") {
+      if (lastPotKp > 0) {
+        rawPotCards.get(lastPotKp)?.push(`   ${text.slice(g.start, g.end + 1).trim()}`);
+        rawOnlyKp.add(lastPotKp);
+      }
     } else if (g.name === "pot" && g.values.size > 0) {
       const kp = Math.abs(nlNumber(g, ["kp"], 1));
+      lastPotKp = kp;
+      if (!rawPotCards.has(kp)) rawPotCards.set(kp, []);
+      rawPotCards.get(kp).push(` ${text.slice(g.start, g.end + 1).trim().replace(/\bkp\s*=\s*-\s*(\d+)/i, "kp=$1")}`);
+      if (!potCardExpressible(g, potTypesSeen, potShapes)) rawOnlyKp.add(kp);
       let pot = potByKp.get(kp);
       if (!pot) {
         pot = blankPotential(kp, g.comment);
@@ -26573,17 +27111,19 @@ function parseFrescoDeck(deckText) {
         pot.name = g.comment;
       }
       const has = (k) => g.values.has(k);
-      const shape = nlNumber(g, ["shape"], 0);
-      if (shape === 2) pot.type = "gaussian";
-      else if (shape === 3) pot.type = "yukawa";
-      if (has("at") || has("ap") || has("rc") || has("v") || has("w") || has("wd") || has("vso")) {
+      if (has("shape")) {
+        const shape = Math.round(nlNumber(g, ["shape"], 0));
+        if (shape >= 0 && shape < FRESCO_TO_SHAPE.length) pot.type = FRESCO_TO_SHAPE[shape];
+      }
+      if (has("at") || has("ap") || has("rc") || has("v") || has("w") || has("vd") || has("wd") || has("vso") || has("vsoi")) {
         let scale = potScale.get(kp) ?? 1;
         if (has("at") || has("ap")) {
-          const at = nlNumber(g, ["at"], 0);
-          const ap = nlNumber(g, ["ap"], 0);
-          scale = at > 0 ? (Math.cbrt(at) + Math.cbrt(ap)) / Math.cbrt(at) : 1;
+          pot.radiusAt = nlNumber(g, ["at"], 0);
+          pot.radiusAp = nlNumber(g, ["ap"], 0);
+          scale = 1;
           potScale.set(kp, scale);
         }
+        if (has("ac") && nlNumber(g, ["ac"], 0) !== 0) pot.ac = nlNumber(g, ["ac"], 0);
         if (has("rc")) {
           const rc = nlNumber(g, ["rc"], 0);
           pot.rc = rc <= POINT_CHARGE_RC ? 0 : rc * scale;
@@ -26594,36 +27134,64 @@ function parseFrescoDeck(deckText) {
         if (has("w")) pot.W0 = nlNumber(g, ["w"], 0);
         if (has("rw")) pot.rw = nlNumber(g, ["rw"], pot.rw) * scale;
         if (has("aw")) pot.aw = nlNumber(g, ["aw"], pot.aw);
+        if (has("vd")) {
+          const vdVal = nlNumber(g, ["vd"], 0);
+          if (vdVal !== 0) {
+            pot.Vd = vdVal;
+            pot.vdr = nlNumber(g, ["vdr"], pot.rd) * scale;
+            pot.vda = nlNumber(g, ["vda"], pot.ad);
+          }
+        }
         if (has("wd")) pot.Wd = nlNumber(g, ["wd"], 0);
         if (has("wdr")) pot.rd = nlNumber(g, ["wdr"], pot.rd) * scale;
         if (has("wda")) pot.ad = nlNumber(g, ["wda"], pot.ad);
         if (has("vso")) pot.Vso = nlNumber(g, ["vso"], 0);
         if (has("rso")) pot.rso = nlNumber(g, ["rso"], pot.rso) * scale;
         if (has("aso")) pot.aso = nlNumber(g, ["aso"], pot.aso);
+        if (has("vsoi")) {
+          const vsoiVal = nlNumber(g, ["vsoi"], 0);
+          if (vsoiVal !== 0) {
+            pot.Vsoi = vsoiVal;
+            pot.rsoi = nlNumber(g, ["rsoi"], pot.rso) * scale;
+            pot.asoi = nlNumber(g, ["asoi"], pot.aso);
+          }
+        }
         for (const [key, vals] of g.values) {
-          const def = /^deft\((\d+)\)$/.exec(key);
-          if (def) deformations.push({ kp, k: parseInt(def[1], 10), length: parseFloat(vals[0]) });
+          const defT = /^deft\((\d+)\)$/.exec(key);
+          if (defT) deformations.push({ kp, k: parseInt(defT[1], 10), length: parseFloat(vals[0]), side: "target" });
+          const defP = /^defp\((\d+)\)$/.exec(key);
+          if (defP) deformations.push({ kp, k: parseInt(defP[1], 10), length: parseFloat(vals[0]), side: "projectile" });
         }
       } else {
-        const type = nlNumber(g, ["type"], 0);
+        const type = Math.abs(nlNumber(g, ["type"], 0));
         const p = nlParams(g);
-        const previousType = lastCardType.get(kp);
-        lastCardType.set(kp, type);
+        const previousBaseType = lastBaseCardType.get(kp);
+        if (type <= 9) lastBaseCardType.set(kp, type);
         if (type === 0) {
-          const scale = p[0] > 0 ? (Math.cbrt(p[0]) + Math.cbrt(p[1])) / Math.cbrt(p[0]) : 1;
-          potScale.set(kp, scale);
-          pot.rc = p[2] * scale;
+          pot.radiusAt = p[0];
+          pot.radiusAp = p[1];
+          potScale.set(kp, 1);
+          pot.rc = p[2] <= POINT_CHARGE_RC ? 0 : p[2];
+          if (p[3]) pot.ac = p[3];
         } else {
           const scale = potScale.get(kp) ?? 1;
           if (type === 1) {
             Object.assign(pot, { V0: p[0], r0: p[1] * scale, a0: p[2], W0: p[3], rw: p[4] * scale, aw: p[5] });
           } else if (type === 2) {
-            Object.assign(pot, { Wd: p[3], rd: p[4] * scale, ad: p[5] });
+            if (p[0] !== 0) Object.assign(pot, { Vd: p[0], vdr: p[1] * scale, vda: p[2] });
+            if (p[3] !== 0) Object.assign(pot, { Wd: p[3], rd: p[4] * scale, ad: p[5] });
           } else if (type === 3) {
-            Object.assign(pot, { Vso: p[0], rso: p[1] * scale, aso: p[2] });
-          } else if (type === 11 && previousType !== 0) {
-            p.slice(0, 6).forEach((length, i) => {
-              if (length !== 0 && !deformations.some((d) => d.kp === kp && d.k === i + 1)) deformations.push({ kp, k: i + 1, length });
+            if (p[0] !== 0) Object.assign(pot, { Vso: p[0], rso: p[1] * scale, aso: p[2] });
+            if (p[3] !== 0) Object.assign(pot, { Vsoi: p[3], rsoi: p[4] * scale, asoi: p[5] });
+          } else if (type === 4) {
+            if (p[0] !== 0) Object.assign(pot, { VsoTarget: p[0], rsoTarget: p[1] * scale, asoTarget: p[2] });
+            if (p[3] !== 0) Object.assign(pot, { VsoiTarget: p[3], rsoiTarget: p[4] * scale, asoiTarget: p[5] });
+          } else if ((type === 10 || type === 11) && previousBaseType !== 0) {
+            const side = type === 10 ? "projectile" : "target";
+            p.slice(0, 7).forEach((length, i) => {
+              if (length !== 0 && !deformations.some((d) => d.kp === kp && d.k === i + 1 && d.side === side)) {
+                deformations.push({ kp, k: i + 1, length, side });
+              }
             });
           }
         }
@@ -26632,44 +27200,62 @@ function parseFrescoDeck(deckText) {
       const kn = nlNumber(g, ["kn1"], overlapsByKn.size + 1);
       const ic1 = nlNumber(g, ["ic1"], 1);
       const core = partitions[ic1 - 1];
+      const inVal = Math.abs(nlNumber(g, ["in"], 2));
+      const side = inVal === 1 ? "projectile" : "target";
+      const sn = nlNumber(g, ["sn"], 0.5);
       overlapsByKn.set(kn, {
         id: `bs${kn}`,
         name: g.comment || `Bound state ${kn}`,
-        coreName: core?.target.name ?? "core",
+        coreName: (side === "projectile" ? core?.projectile.name : core?.target.name) ?? "core",
         valenceName: "n",
         bindingEnergy: nlNumber(g, ["be"], 0),
         orbitalL: nlNumber(g, ["l"], 0),
         totalJ: nlNumber(g, ["j"], 0.5),
         nodes: Math.max(0, nlNumber(g, ["nn"], 1) - 1),
         potentialIndex: Math.max(1, nlNumber(g, ["kbpot"], 1)) - 1,
-        searchV0: nlNumber(g, ["isc"], 0) !== 0
+        searchV0: nlNumber(g, ["isc"], 0) !== 0,
+        ...side === "projectile" ? { side } : {},
+        ...sn !== 0.5 ? { valenceSpin: sn } : {}
       });
-    } else if (g.name === "coupling" && g.values.size > 0) {
-      const kind = nlNumber(g, ["kind"], 0);
-      pendingTransfer = kind >= 5 && kind <= 7 ? { icto: Math.abs(nlNumber(g, ["icto"], 2)), icfrom: nlNumber(g, ["icfrom"], 1) } : null;
-    } else if (g.name === "cfp" && pendingTransfer) {
-      const fromPartition = partitions[pendingTransfer.icfrom - 1];
-      const toPartition = partitions[pendingTransfer.icto - 1];
-      const from = fromPartition && states.find((s) => s.partitionId === fromPartition.id);
-      const to = toPartition && states.find((s) => s.partitionId === toPartition.id);
-      const a = nlNumber(g, ["a"], 1);
-      if (from && to && Math.abs(nlNumber(g, ["in"], 2)) === 2) {
-        couplings.push({
-          id: `c${couplings.length + 1}`,
-          fromStateId: from.id,
-          toStateId: to.id,
-          couplingType: "transfer-dwba",
-          lambda: 0,
-          beta: 0,
-          spectroscopicFactor: Number((a * a).toPrecision(6)),
-          boundStateId: `bs${nlNumber(g, ["kn"], 1)}`
+    } else if (g.name === "coupling") {
+      flushPendingCoupling();
+      if (g.values.size > 0) {
+        const kind = nlNumber(g, ["kind"], 0);
+        if (kind === 2 || kind >= 5 && kind <= 7) {
+          pending = {
+            kind,
+            icto: Math.abs(nlNumber(g, ["icto"], 2)),
+            icfrom: nlNumber(g, ["icfrom"], 1),
+            ip1: nlNumber(g, ["ip1"], 0),
+            ip2: nlNumber(g, ["ip2"], kind === 2 ? 1 : 0),
+            ip3: nlNumber(g, ["ip3"], 0),
+            ip4: nlNumber(g, ["ip4"], 0),
+            hasP1: g.values.has("p1"),
+            hasP2: g.values.has("p2"),
+            p1: nlNumber(g, ["p1"], 0),
+            p2: nlNumber(g, ["p2"], 0),
+            cfps: []
+          };
+        }
+      }
+    } else if (g.name === "cfp" && pending) {
+      const rawIn = nlNumber(g, ["in"], 2);
+      if (rawIn !== 0) {
+        pending.cfps.push({
+          inAbs: Math.abs(rawIn) === 1 ? 1 : 2,
+          ib: nlNumber(g, ["ib"], 1),
+          ia: nlNumber(g, ["ia"], 1),
+          kn: nlNumber(g, ["kn"], 1),
+          a: nlNumber(g, ["a"], 1)
         });
       }
     }
   }
+  flushPendingCoupling();
   [...potByKp.keys()].sort((a, b) => a - b).forEach((kp) => {
     const pot = potByKp.get(kp);
     pot.id = `pot${kp}`;
+    if (kp !== potentials.length + 1) pot.kp = kp;
     potentials.push(pot);
   });
   const kpOrder = [...potByKp.keys()].sort((a, b) => a - b);
@@ -26683,14 +27269,24 @@ function parseFrescoDeck(deckText) {
     bs.potentialIndex = idx >= 0 ? idx : 0;
     boundStates.push(bs);
   });
+  for (const ref of rawCouplingKps) {
+    const idx = kpOrder.indexOf(ref.kp);
+    if (idx >= 0) couplings[ref.couplingIndex].corePotentialIndex = idx;
+  }
   for (const d of deformations) {
     const potIndex = kpOrder.indexOf(d.kp);
     const users = states.filter((s) => s.potentialIndex === potIndex);
     const ground = users[0];
     const partition = partitions.find((p) => p.id === ground?.partitionId);
     if (!ground || !partition) continue;
-    const radius = (potentials[potIndex]?.r0 || 1.2) * Math.cbrt(partition.target.massNumber);
-    users.slice(1).forEach((excited) => {
+    const isProj = d.side === "projectile";
+    const mass = isProj ? partition.projectile.massNumber : partition.target.massNumber;
+    const radius = (potentials[potIndex]?.r0 || 1.2) * Math.cbrt(mass || 1);
+    const matchesProj = (s) => (s.projectileExcitationEnergy ?? 0) !== (ground.projectileExcitationEnergy ?? 0) || s.projectileSpin !== ground.projectileSpin || (s.projectileParity ?? partition.projectile.parity) !== (ground.projectileParity ?? partition.projectile.parity);
+    const matchesTarg = (s) => s.excitationEnergy !== ground.excitationEnergy || s.targetSpin !== ground.targetSpin || s.parity !== ground.parity;
+    const candidates = users.slice(1).filter((s) => isProj ? matchesProj(s) : matchesTarg(s));
+    const targets = candidates.length > 0 ? candidates : !isProj ? users.slice(1) : [];
+    targets.forEach((excited) => {
       couplings.push({
         id: `c${couplings.length + 1}`,
         fromStateId: ground.id,
@@ -26698,7 +27294,8 @@ function parseFrescoDeck(deckText) {
         couplingType: "inelastic-multipole",
         lambda: d.k,
         beta: Number((d.length / radius).toPrecision(6)),
-        spectroscopicFactor: 1
+        spectroscopicFactor: 1,
+        ...isProj ? { excitationSide: "projectile" } : {}
       });
     });
   }
@@ -26743,6 +27340,46 @@ function parseFrescoDeck(deckText) {
       potentialIndex: 0
     });
   }
+  const hasTransfersOrCapture = couplings.some((c) => c.couplingType === "transfer-dwba" || c.couplingType === "radiative-capture");
+  const hasInelastic = couplings.some((c) => c.couplingType === "inelastic-multipole");
+  const firstPartCount = states.filter((s) => s.partitionId === partitions[0].id).length;
+  const autoIter = hasTransfersOrCapture ? 1 : 0;
+  const autoIblock = hasInelastic && firstPartCount > 1 ? firstPartCount : void 0;
+  const potEnd = groups.find((g) => g.name === "pot" && (g.values.size === 0 || nlNumber(g, ["kp"], 1) < 0));
+  let rawTail;
+  if (potEnd && !tailExpressible(groups.filter((g) => g.start > potEnd.end))) {
+    const lineEnd = text.indexOf("\n", potEnd.end);
+    rawTail = lineEnd < 0 ? "" : text.slice(lineEnd + 1).replace(/\s+$/, "");
+  }
+  let rawPartitions;
+  const partGroups = groups.filter((g) => g.name === "partition" || g.name === "states");
+  const partEnd = groups.find((g) => g.name === "partition" && g.values.size === 0);
+  if (partGroups.length > 0 && partEnd && !partitionsExpressible(partGroups)) {
+    const first = partGroups[0];
+    const lineStart = text.lastIndexOf("\n", first.start) + 1;
+    rawPartitions = text.slice(lineStart, partEnd.start).replace(/\s+$/, "");
+  }
+  for (const kp of rawOnlyKp) {
+    const pot = potByKp.get(kp);
+    if (pot) pot.rawCards = rawPotCards.get(kp);
+  }
+  potentials.forEach((pot, idx) => {
+    if (pot.radiusAt === void 0) return;
+    const userState = states.find((s) => s.potentialIndex === idx);
+    const userPartition = partitions.find((p) => p.id === userState?.partitionId);
+    if (userPartition && (pot.radiusAp ?? 0) === 0 && pot.radiusAt === userPartition.target.massNumber) {
+      delete pot.radiusAt;
+      delete pot.radiusAp;
+    }
+  });
+  const maxChannelSpin = Math.max(
+    0,
+    ...states.map((s) => Math.abs(s.projectileSpin) + Math.abs(s.targetSpin)),
+    ...partitions.filter((p) => !states.some((s) => s.partitionId === p.id)).map((p) => Math.abs(p.projectile.spin) + Math.abs(p.target.spin))
+  );
+  const hcmChanged = stableStepSize({ title, eLab, rmatch, rmax, dr, lmax, angleStart, angleEnd, angleStep, partitions, states, potentials, boundStates, couplings }) !== dr;
+  const keepJtmax = deckJtmax !== void 0 && deckJtmax !== lmax + maxChannelSpin;
+  if (deckKqmax !== void 0 && deckKqmax !== ((partitions[0]?.projectile.spin ?? 0) > 0 ? 1 : 0)) frescoExtras.push(`kqmax=${deckKqmax}`);
   return {
     title,
     eLab,
@@ -26757,7 +27394,24 @@ function parseFrescoDeck(deckText) {
     states,
     potentials,
     boundStates,
-    couplings
+    couplings,
+    ...parsedIter !== void 0 && parsedIter !== autoIter ? { iter: parsedIter } : {},
+    ...parsedIblock !== void 0 && parsedIblock !== (autoIblock ?? 0) ? { iblock: parsedIblock } : {},
+    ...pade !== void 0 ? { pade } : {},
+    ...rintp !== void 0 ? { rintp } : {},
+    ...hnl !== void 0 ? { hnl } : {},
+    ...rnl !== void 0 ? { rnl } : {},
+    ...centre !== void 0 ? { centre } : {},
+    ...rasym !== void 0 ? { rasym } : {},
+    ...jbord !== void 0 ? { jbord } : {},
+    ...jump !== void 0 ? { jump } : {},
+    ...jtmin !== void 0 ? { jtmin } : {},
+    ...absend !== void 0 ? { absend } : {},
+    ...keepJtmax ? { jtmax: deckJtmax } : {},
+    ...hcmChanged ? { hcmAsWritten: true } : {},
+    ...rawTail !== void 0 ? { rawTail } : {},
+    ...rawPartitions !== void 0 ? { rawPartitions } : {},
+    ...frescoExtras.length > 0 ? { frescoExtra: frescoExtras.join(" ") } : {}
   };
 }
 function parseFort16Output(fort16Text) {
@@ -26981,10 +27635,10 @@ var POTENTIAL_FIT_TERMS = [
   { key: "rso", label: "r_so", card: "spinorbit", col: 2, unit: "fm" },
   { key: "aso", label: "a_so", card: "spinorbit", col: 3, unit: "fm" }
 ];
-function locatePotentialParameter(deckText, potentialIndex, key) {
+function locatePotentialParameter(deckText, potentialIndex, key, deckKp) {
   const term = POTENTIAL_FIT_TERMS.find((t) => t.key === key);
   if (!term) return { error: "not a fittable parameter" };
-  const kp = potentialIndex + 1;
+  const kp = deckKp ?? potentialIndex + 1;
   const pline = potentialCards(deckText, kp).indexOf(term.card) + 1;
   if (pline === 0) {
     const what = term.card === "surface" ? "W_D" : term.card === "spinorbit" ? "V_so" : "V or W";
@@ -26993,13 +27647,217 @@ function locatePotentialParameter(deckText, potentialIndex, key) {
   return { kp, pline, col: term.col, card: term.card };
 }
 var num2 = (v) => Number.isFinite(v) ? Number(v.toPrecision(10)).toString() : "0";
+function readDeckNamelistGroups(text) {
+  const groups = [];
+  let i = 0;
+  while (i < text.length) {
+    const start = text.indexOf("&", i);
+    if (start < 0) break;
+    const nameMatch = /^&(\w+)/.exec(text.slice(start));
+    if (!nameMatch) {
+      i = start + 1;
+      continue;
+    }
+    let j = start + nameMatch[0].length;
+    let body = "";
+    let quote = null;
+    while (j < text.length) {
+      const ch = text[j];
+      if (quote) {
+        if (ch === quote) quote = null;
+        body += ch;
+      } else if (ch === "'" || ch === '"') {
+        quote = ch;
+        body += ch;
+      } else if (ch === "!") {
+        while (j < text.length && text[j] !== "\n") j++;
+        continue;
+      } else if (ch === "/") {
+        break;
+      } else {
+        body += ch;
+      }
+      j++;
+    }
+    const values = /* @__PURE__ */ new Map();
+    const keyPattern = /([a-zA-Z_]\w*(?:\s*\([^)]*\))?)\s*=/g;
+    const keys = [];
+    let m;
+    while ((m = keyPattern.exec(body)) !== null) {
+      keys.push({ key: m[1].replace(/\s+/g, "").toLowerCase(), start: m.index, end: keyPattern.lastIndex });
+    }
+    keys.forEach((k, ki) => {
+      const raw = body.slice(k.end, ki + 1 < keys.length ? keys[ki + 1].start : body.length);
+      const tokens = raw.match(/'[^']*'|"[^"]*"|[^\s,]+/g) || [];
+      values.set(k.key, tokens.map((t) => t.replace(/^['"]|['"]$/g, "").trim()));
+    });
+    groups.push({ name: nameMatch[1].toLowerCase(), values, start, end: j });
+    i = j + 1;
+  }
+  return groups;
+}
+function readPotFloat(group, keys, fallback = 0) {
+  for (const key of keys) {
+    const v = group.values.get(key);
+    if (v && v.length > 0) {
+      const n = parseFloat(v[0].replace(/[dD]/, "e"));
+      if (!isNaN(n)) return n;
+    }
+  }
+  return fallback;
+}
+function readPotArray(group, prefixes) {
+  const arr = [0, 0, 0, 0, 0, 0, 0];
+  for (const [key, vals] of group.values) {
+    for (const prefix of prefixes) {
+      const range = new RegExp(`^${prefix}\\((\\d+):(\\d+)\\)$`).exec(key);
+      const single = new RegExp(`^${prefix}\\((\\d+)\\)$`).exec(key) || new RegExp(`^${prefix}(\\d)$`).exec(key);
+      const nums = vals.map((v) => parseFloat(v.replace(/[dD]/, "e")));
+      if (range) {
+        nums.forEach((n, k) => {
+          const idx = parseInt(range[1], 10) - 1 + k;
+          if (idx >= 0 && idx < 7 && !isNaN(n)) arr[idx] = n;
+        });
+      } else if (single) {
+        const idx = parseInt(single[1], 10) - 1;
+        if (idx >= 0 && idx < 7 && !isNaN(nums[0])) arr[idx] = nums[0];
+      } else if (key === prefix) {
+        nums.forEach((n, idx) => {
+          if (idx < 7 && !isNaN(n)) arr[idx] = n;
+        });
+      }
+    }
+  }
+  return arr;
+}
+var CONTEXT_LABEL = {
+  0: "Coulomb",
+  1: "Volume",
+  2: "Surface",
+  3: "Spin-orbit",
+  4: "Target SO"
+};
+function listDeformationTerms(deckText) {
+  const terms = [];
+  const plineByKp = /* @__PURE__ */ new Map();
+  const lastBaseTypeByKp = /* @__PURE__ */ new Map();
+  const nonZero = (g, keys) => keys.some((k) => Math.abs(readPotFloat(g, [k], 0)) > 1e-10);
+  const pushCardTerms = (kp, pline, type, vals, isCoulomb, context, groupStart, groupEnd, combinedArrayPrefix) => {
+    const side = type === 10 ? "projectile" : "target";
+    for (let col = 1; col <= 7; col++) {
+      const value = vals[col - 1];
+      if (Math.abs(value) <= 1e-10) continue;
+      const prefix = isCoulomb ? `M(E${col})` : `\u03B4_${col}`;
+      const label2 = `${prefix} (${side}, ${context})`;
+      terms.push({
+        potentialIndex: kp - 1,
+        kp,
+        pline,
+        col,
+        side,
+        isCoulomb,
+        context,
+        value,
+        label: label2,
+        groupStart,
+        groupEnd,
+        combinedArrayPrefix
+      });
+    }
+  };
+  for (const g of readDeckNamelistGroups(deckText)) {
+    if (g.name !== "pot" || g.values.size === 0) continue;
+    const kp = Math.abs(readPotFloat(g, ["kp"], 0));
+    if (!kp) continue;
+    const params = readPotArray(g, ["p", "def"]);
+    const combined = !g.values.has("type") && params.every((p) => p === 0);
+    if (!combined) {
+      const type = Math.abs(readPotFloat(g, ["type"], 0));
+      const pline = (plineByKp.get(kp) ?? 0) + 1;
+      plineByKp.set(kp, pline);
+      if (type === 10 || type === 11) {
+        const baseType = lastBaseTypeByKp.get(kp);
+        const isCoulomb = baseType === 0;
+        const context = baseType !== void 0 ? CONTEXT_LABEL[baseType] ?? "Nuclear" : "Nuclear";
+        pushCardTerms(kp, pline, type, params, isCoulomb, context, g.start, g.end);
+      } else {
+        lastBaseTypeByKp.set(kp, type);
+      }
+      continue;
+    }
+    const nextPline = () => {
+      const pline = (plineByKp.get(kp) ?? 0) + 1;
+      plineByKp.set(kp, pline);
+      return pline;
+    };
+    if (nonZero(g, ["rc"])) {
+      nextPline();
+      lastBaseTypeByKp.set(kp, 0);
+    }
+    const mnep = readPotArray(g, ["mnep"]);
+    if (mnep.some((v) => Math.abs(v) > 1e-10)) {
+      pushCardTerms(kp, nextPline(), 10, mnep, true, "Coulomb", g.start, g.end, "mnep");
+    }
+    const mnet = readPotArray(g, ["mnet"]);
+    if (mnet.some((v) => Math.abs(v) > 1e-10)) {
+      pushCardTerms(kp, nextPline(), 11, mnet, true, "Coulomb", g.start, g.end, "mnet");
+    }
+    if (nonZero(g, ["v", "w"])) {
+      nextPline();
+      lastBaseTypeByKp.set(kp, 1);
+    }
+    if (nonZero(g, ["vd", "wd"])) {
+      nextPline();
+      lastBaseTypeByKp.set(kp, 2);
+    }
+    const defp = readPotArray(g, ["defp"]);
+    if (defp.some((v) => Math.abs(v) > 1e-10)) {
+      pushCardTerms(kp, nextPline(), 10, defp, false, "Nuclear", g.start, g.end, "defp");
+    }
+    const deft = readPotArray(g, ["deft"]);
+    if (deft.some((v) => Math.abs(v) > 1e-10)) {
+      pushCardTerms(kp, nextPline(), 11, deft, false, "Nuclear", g.start, g.end, "deft");
+    }
+    if (nonZero(g, ["vso", "vsoi"])) {
+      nextPline();
+      lastBaseTypeByKp.set(kp, 3);
+    }
+  }
+  return terms;
+}
+function locateDeformationParameter(deckText, potentialIndex, pline, col) {
+  const kp = potentialIndex + 1;
+  const term = listDeformationTerms(deckText).find((t) => t.kp === kp && t.pline === pline && t.col === col);
+  if (!term) return { error: `No deformation term at kp=${kp}, line=${pline}, col=${col}` };
+  return { kp: term.kp, pline: term.pline, col: term.col, value: term.value };
+}
+function ensureDeckKqmax(deckText, datasets) {
+  const maxK = Math.max(0, ...datasets.map((d) => d.type === "angular" ? d.k ?? 0 : 0));
+  if (maxK <= 0) return deckText;
+  const groups = readDeckNamelistGroups(deckText);
+  const fresco = groups.find((g) => g.name === "fresco");
+  if (!fresco) return deckText;
+  const current = readPotFloat(fresco, ["kqmax"], 0);
+  if (current >= maxK) return deckText;
+  const body = deckText.slice(fresco.start, fresco.end);
+  const kqMatch = /(^|[\s,])(kqmax)\s*=\s*[^\s,/]+/i;
+  const updated = kqMatch.test(body) ? body.replace(kqMatch, `$1$2=${maxK}`) : `${body.replace(/\s+$/, "")} kqmax=${maxK} `;
+  return deckText.slice(0, fresco.start) + updated + deckText.slice(fresco.end);
+}
 function transferIds(config2) {
   return groupTransfers(config2).flat().map((c) => c.id);
 }
-function startingValue(config2, p) {
+function startingValue(config2, p, deckText) {
   switch (p.kind) {
     case "potential":
       return config2.potentials[p.potentialIndex]?.[p.key];
+    case "deformation": {
+      if (deckText) {
+        const at = locateDeformationParameter(deckText, p.potentialIndex, p.pline, p.col);
+        if (!("error" in at)) return at.value;
+      }
+      return 0;
+    }
     case "spectroscopic":
       return Math.sqrt(Math.max(0, config2.couplings.find((c) => c.id === p.couplingId)?.spectroscopicFactor ?? 0));
     case "normalisation":
@@ -27016,9 +27874,13 @@ function buildSearchFile(config2, deckText, variables, datasets) {
   variables.forEach((v, i) => {
     const p = v.param;
     const name = `p${i + 1}`;
-    const step = Math.max(Math.abs(startingValue(config2, p)) * 0.01, 1e-3);
+    const step = Math.max(Math.abs(startingValue(config2, p, deckText)) * 0.01, 1e-3);
     if (p.kind === "potential") {
-      const at = locatePotentialParameter(deckText, p.potentialIndex, p.key);
+      const at = locatePotentialParameter(deckText, p.potentialIndex, p.key, config2.potentials[p.potentialIndex]?.kp);
+      if ("error" in at) throw new Error(at.error);
+      lines.push(` &variable kind=1 name='${name}' kp=${at.kp} pline=${at.pline} col=${at.col} step=${num2(step)}${bounds(v)} /`);
+    } else if (p.kind === "deformation") {
+      const at = locateDeformationParameter(deckText, p.potentialIndex, p.pline, p.col);
       if ("error" in at) throw new Error(at.error);
       lines.push(` &variable kind=1 name='${name}' kp=${at.kp} pline=${at.pline} col=${at.col} step=${num2(step)}${bounds(v)} /`);
     } else if (p.kind === "spectroscopic") {
@@ -27036,12 +27898,21 @@ function buildSearchFile(config2, deckText, variables, datasets) {
     }
   });
   for (const d of datasets) {
-    const common = `abserr=T lab=F points=${d.points.length}`;
+    const common = `abserr=T lab=${d.lab ? "T" : "F"} points=${d.points.length}`;
     if (d.type === "angular") {
-      const ratio = d.quantity === "ratio";
-      lines.push(
-        ` &data type=0 idir=${ratio ? 1 : 0} iscale=${ratio ? -1 : 2} ic=${d.partition} ia=${d.state} energy=${num2(d.energy ?? config2.eLab)} ${common} /`
-      );
+      const k = d.k ?? 0;
+      const q = d.q ?? 0;
+      if (k > 0) {
+        lines.push(
+          ` &data type=0 idir=0 iscale=-1 k=${k} q=${q} ic=${d.partition} ia=${d.state} energy=${num2(d.energy ?? config2.eLab)} ${common} /`
+        );
+      } else {
+        const ratio = d.quantity === "ratio";
+        const iscale = ratio ? -1 : d.iscale ?? 2;
+        lines.push(
+          ` &data type=0 idir=${ratio ? 1 : 0} iscale=${iscale} ic=${d.partition} ia=${d.state} energy=${num2(d.energy ?? config2.eLab)} ${common} /`
+        );
+      }
     } else if (d.type === "excitation") {
       lines.push(` &data type=2 idir=0 iscale=2 ic=${d.partition} ia=${d.state} angle=${num2(d.angle ?? 90)} ${common} /`);
     } else if (d.type === "integrated") {
@@ -27100,6 +27971,78 @@ function parseSfrescoScan(stdout) {
   }));
 }
 
+// src/physics/deckPatch.ts
+var SCALAR_KEYS = ["title", "eLab", "angleStart", "angleEnd", "angleStep", "dr", "rmatch", "lmax", "rmax", "jtmax"];
+var POTENTIAL_KEYS = [...POTENTIAL_FIT_TERMS.map((t) => t.key), "rc"];
+function skeleton(config2) {
+  const c = { ...config2 };
+  for (const k of SCALAR_KEYS) delete c[k];
+  c.potentials = config2.potentials.map((p) => {
+    const q = { ...p };
+    for (const k of POTENTIAL_KEYS) delete q[k];
+    return q;
+  });
+  c.couplings = config2.couplings.map((x) => ({ ...x, spectroscopicFactor: 0 }));
+  return JSON.stringify(c);
+}
+var kpOf2 = (config2, index) => config2.potentials[index]?.kp ?? index + 1;
+function patchDeckForEdit(deck, before, after) {
+  if (skeleton(before) !== skeleton(after)) return null;
+  let d = deck;
+  if (after.title !== before.title) {
+    const nl = d.indexOf("\n");
+    d = `${(after.title || "FRESCO Calculation").slice(0, 80)}${nl < 0 ? "" : d.slice(nl)}`;
+  }
+  const fresco = [
+    ["eLab", ["elab(1)", "elab"]],
+    ["angleStart", ["thmin"]],
+    ["angleEnd", ["thmax"]],
+    ["angleStep", ["thinc"]],
+    ["dr", ["hcm"]]
+  ];
+  for (const [key, names] of fresco) {
+    if (after[key] !== before[key]) d = patchDeckFresco(d, names, after[key]);
+  }
+  if (after.rmatch !== before.rmatch) {
+    const sign = deckFrescoNumber(d, ["rmatch"], 1) < 0 ? -1 : 1;
+    d = patchDeckFresco(d, ["rmatch"], sign * Math.abs(after.rmatch));
+  }
+  if (after.lmax !== before.lmax) {
+    const jtmax = deckFrescoNumber(d, ["jtmax"], before.jtmax ?? before.lmax);
+    d = patchDeckFresco(d, ["jtmax"], Math.max(0, jtmax + after.lmax - before.lmax));
+  } else if (after.jtmax !== void 0 && after.jtmax !== before.jtmax) {
+    d = patchDeckFresco(d, ["jtmax"], after.jtmax);
+  }
+  for (let i = 0; i < after.potentials.length; i++) {
+    const a = after.potentials[i];
+    const b = before.potentials[i];
+    const kp = kpOf2(after, i);
+    for (const key of POTENTIAL_KEYS) {
+      if (a[key] === b[key]) continue;
+      const value = a[key];
+      if (key === "rc") {
+        if (!potentialCards(d, kp).includes("coulomb")) return null;
+        d = patchDeckPotential(d, kp, "coulomb", 3, value > 0 ? value : 1e-4);
+        continue;
+      }
+      const term = POTENTIAL_FIT_TERMS.find((t) => t.key === key);
+      if (!potentialCards(d, kp).includes(term.card)) return null;
+      d = patchDeckPotential(d, kp, term.card, term.col, value);
+    }
+  }
+  const transfers = after.couplings.filter((c) => c.couplingType === "transfer-dwba");
+  const changed = transfers.filter((c) => c.spectroscopicFactor !== before.couplings.find((x) => x.id === c.id)?.spectroscopicFactor);
+  if (changed.length > 0) {
+    const cfpCount = (d.match(/&cfp\b[^/]*\w[^/]*\//gi) ?? []).length;
+    if (after.rawTail !== void 0 || transfers.some((c) => c.projectileBoundStateId) || cfpCount !== transfers.length) return null;
+    for (const c of changed) {
+      const amplitude = (c.amplitudeSign ?? 1) * Math.sqrt(Math.max(0, c.spectroscopicFactor));
+      d = patchDeckCfp(d, transfers.indexOf(c) + 1, amplitude);
+    }
+  }
+  return d;
+}
+
 // src/physics/mcpTools.ts
 var MCP_INSTRUCTIONS = `FRESCO coupled-reaction-channels calculations (Ian J. Thompson's official Fortran FRESCO, compiled to WebAssembly).
 Start with list_examples / get_example to see a setup, then run_fresco with an example id, a modified setup, or any FRESCO namelist deck.
@@ -27107,7 +28050,15 @@ fit_sfresco fits optical-potential parameters, spectroscopic factors, normalisat
 Energies are lab MeV, angles centre-of-mass degrees, cross sections mb/sr (mb when integrated). Radii are r0 with R = r0\xB7A_target^(1/3).`;
 var POTENTIAL_PARAMETER_NAMES = POTENTIAL_FIT_TERMS.map((t) => t.label);
 function resolveSource(src) {
-  if (src.deck) return { config: parseFrescoDeck(src.deck), deck: src.deck };
+  if (src.deck) {
+    const parsed = parseFrescoDeck(src.deck);
+    const overrides = Object.entries(src.overrides ?? {}).filter(([, v]) => v !== void 0);
+    if (overrides.length === 0) return { config: parsed, deck: src.deck };
+    const config3 = { ...parsed, ...Object.fromEntries(overrides) };
+    const deck = patchDeckForEdit(src.deck, parsed, config3);
+    if (deck === null) throw new Error("These overrides cannot be applied to the deck in place; edit the deck instead.");
+    return { config: config3, deck };
+  }
   let config2;
   if (src.setup) config2 = src.setup;
   else {
@@ -27274,6 +28225,38 @@ function parseFort17(text) {
   return { sMatrix, wavefunctions };
 }
 var E2 = 1.43997;
+function radialCurve(shape, deriv, r, radius, a) {
+  if (a <= 0) return 0;
+  const rh = (r - radius) / a;
+  const rhl = Math.max(-75, Math.min(75, rh));
+  const e = Math.exp(-rhl);
+  if (deriv === 0) {
+    switch (shape) {
+      case "woods-saxon":
+        return e / (1 + e);
+      case "woods-saxon-squared":
+        return (e / (1 + e)) ** 2;
+      case "gaussian":
+        return Math.exp(-Math.min(rh * rh, 75));
+      case "yukawa":
+        return e / r;
+      case "exponential":
+        return e;
+    }
+  }
+  switch (shape) {
+    case "woods-saxon":
+      return -4 * e / (1 + e) ** 2;
+    case "woods-saxon-squared":
+      return -8 * e * e / (1 + e) ** 3;
+    case "gaussian":
+      return -2 * Math.exp(-Math.min(rh * rh, 75)) * rh;
+    case "yukawa":
+      return -e / (r * r) * (r / a + 1);
+    case "exponential":
+      return -e;
+  }
+}
 function potentialCurves(config2) {
   const entrance = config2.partitions[0];
   const state = config2.states.find((s) => s.partitionId === entrance?.id);
@@ -27281,19 +28264,21 @@ function potentialCurves(config2) {
   if (!entrance || !pot) return [];
   const a13 = Math.cbrt(entrance.target.massNumber);
   const zz = entrance.projectile.chargeNumber * entrance.target.chargeNumber;
-  const ws = (r, r0, a) => 1 / (1 + Math.exp((r - r0 * a13) / a));
-  const e = (r, r0, a) => Math.exp(-(r - r0 * a13) / a);
+  const shape = pot.type ?? "woods-saxon";
   const rc = pot.rc * a13;
   const rmax = Math.max(config2.rmatch, 1);
+  const vd = pot.Vd ?? 0;
+  const vdr = pot.vdr ?? pot.rd;
+  const vda = pot.vda ?? pot.ad;
   const points = [];
   for (let n = 1; n <= 200; n++) {
     const r = n / 200 * rmax;
-    const vReal = -pot.V0 * ws(r, pot.r0, pot.a0);
-    const wVol = -pot.W0 * ws(r, pot.rw, pot.aw);
-    const es = e(r, pot.rd, pot.ad);
-    const wSurf = pot.ad > 0 ? -pot.Wd * 4 * es / (1 + es) ** 2 : 0;
-    const eso = e(r, pot.rso, pot.aso);
-    const vSpinOrbit = pot.aso > 0 ? -2 * pot.Vso * eso / ((1 + eso) ** 2 * pot.aso * r) : 0;
+    const vRealVol = -pot.V0 * radialCurve(shape, 0, r, pot.r0 * a13, pot.a0);
+    const vRealSurf = vd !== 0 ? vd * radialCurve(shape, 1, r, vdr * a13, vda) : 0;
+    const vReal = vRealVol + vRealSurf;
+    const wVol = -pot.W0 * radialCurve(shape, 0, r, pot.rw * a13, pot.aw);
+    const wSurf = pot.Wd !== 0 ? pot.Wd * radialCurve(shape, 1, r, pot.rd * a13, pot.ad) : 0;
+    const vSpinOrbit = pot.Vso !== 0 && pot.aso > 0 ? pot.Vso * radialCurve(shape, 1, r, pot.rso * a13, pot.aso) / pot.aso * (2 / (4 * r)) : 0;
     const vCoulomb = zz === 0 ? 0 : rc > 0 && r < rc ? zz * E2 / (2 * rc) * (3 - r * r / (rc * rc)) : zz * E2 / r;
     points.push({ r, vReal, wVol, wSurf, vCoulomb, vSpinOrbit, vTotalReal: vReal + vCoulomb, vTotalImag: wVol + wSurf });
   }
@@ -27301,7 +28286,12 @@ function potentialCurves(config2) {
 }
 
 // src/fortran/frescoResult.ts
-var FRESCO_OUTPUT_FILES = ["fresco.out", "fort.16", "fort.17", "fort.57", "fort.13", "fort.14", "fort.38", "fort.39", "fort.200"];
+var MAX_OUTPUT_FILE_BYTES = 5 * 1024 * 1024;
+function sanitizeInputFilename(name) {
+  const base = name.trim().replace(/^.*[\\/]/, "");
+  if (!base || base === "." || base === ".." || /[\0<>:"|?*]/.test(base)) return null;
+  return base;
+}
 function projectileSpinOf(deck) {
   const config2 = typeof deck === "string" ? parseFrescoDeck(deck) : deck;
   return config2.partitions[0]?.projectile.spin ?? 0;
@@ -27360,6 +28350,10 @@ function buildFortranRunResult(run2) {
     fort16: fort16Raw
   };
   const error2 = stopLine ? `FRESCO stopped: ${stopLine.trim()}` : angularDistribution.length === 0 ? `FRESCO produced no cross sections (exit code ${code}). ${stderr.trim().split("\n")[0] || ""}`.trim() : void 0;
+  const allFiles = { ...files };
+  if (frescoOutRaw && !allFiles["fresco.out"]) {
+    allFiles["fresco.out"] = frescoOutRaw;
+  }
   return {
     success: !error2,
     engineUsed: engine,
@@ -27370,6 +28364,7 @@ function buildFortranRunResult(run2) {
     fort16Raw,
     frescoOutRaw,
     fort57Raw,
+    files: allFiles,
     error: error2
   };
 }
@@ -27395,6 +28390,31 @@ function loadModule(program) {
   }
   return loading;
 }
+function readWasmTextFile(FS, filePath, size) {
+  if (size <= 0) return null;
+  const toRead = Math.min(size, MAX_OUTPUT_FILE_BYTES);
+  let bytes;
+  if (size <= MAX_OUTPUT_FILE_BYTES) {
+    bytes = FS.readFile(filePath, { encoding: "binary" });
+  } else {
+    const stream = FS.open(filePath, "r");
+    try {
+      bytes = new Uint8Array(toRead);
+      const bytesRead = FS.read(stream, bytes, 0, toRead, 0);
+      if (bytesRead < toRead) bytes = bytes.subarray(0, bytesRead);
+    } finally {
+      FS.close(stream);
+    }
+  }
+  const probeLen = Math.min(bytes.length, 1024);
+  for (let i = 0; i < probeLen; i++) {
+    if (bytes[i] === 0) return null;
+  }
+  const text = Buffer.from(bytes).toString("utf-8");
+  return size > MAX_OUTPUT_FILE_BYTES ? `${text}
+[truncated at 5 MB]
+` : text;
+}
 async function runProgram(program, stdin, inputFiles, outputFiles) {
   const { create, wasmBinary } = await loadModule(program);
   const stdout = [];
@@ -27406,7 +28426,11 @@ async function runProgram(program, stdin, inputFiles, outputFiles) {
     print: (line) => stdout.push(line),
     printErr: (line) => stderr.push(line)
   });
-  for (const [name, text] of Object.entries(inputFiles)) module.FS.writeFile(`/${name}`, text);
+  for (const [name, text] of Object.entries(inputFiles)) {
+    const safe = sanitizeInputFilename(name);
+    if (safe) module.FS.writeFile(`/${safe}`, text);
+  }
+  const preExisting = new Set(module.FS.readdir("/"));
   let exitCode = 0;
   try {
     exitCode = module.callMain([]);
@@ -27418,19 +28442,24 @@ async function runProgram(program, stdin, inputFiles, outputFiles) {
     }
   }
   const files = {};
-  for (const name of outputFiles) {
+  const namesToRead = outputFiles === "all" ? module.FS.readdir("/").filter((name) => name !== "." && name !== ".." && !preExisting.has(name)) : outputFiles;
+  for (const name of namesToRead) {
     try {
-      files[name] = module.FS.readFile(`/${name}`, { encoding: "utf8" });
+      const filePath = `/${name}`;
+      const stat = module.FS.stat(filePath);
+      if (module.FS.isDir(stat.mode)) continue;
+      const text = readWasmTextFile(module.FS, filePath, stat.size);
+      if (text !== null) files[name] = text;
     } catch {
     }
   }
   return { exitCode, stdout: stdout.join("\n"), stderr: stderr.join("\n"), files };
 }
-async function runFrescoNode(deck, config2) {
+async function runFrescoNode(deck, config2, inputFiles = {}) {
   const start = performance.now();
   const text = typeof deck === "string" ? deck : generateFrescoDeck(deck);
   const run2 = await runProgram("fresco", text.endsWith("\n") ? text : `${text}
-`, {}, FRESCO_OUTPUT_FILES);
+`, inputFiles, "all");
   const result = buildFortranRunResult({
     engine: "Fortran FRESCO (WebAssembly)",
     executable: "fresco.wasm",
@@ -27446,8 +28475,9 @@ async function runFrescoNode(deck, config2) {
   return result;
 }
 async function runSfrescoNode(config2, deckText, variables, datasets) {
-  const searchFile = buildSearchFile(config2, deckText, variables, datasets);
-  const run2 = await runProgram("sfresco", FIT_COMMANDS, { [SEARCH_FILE]: searchFile, [DECK_FILE]: deckText }, []);
+  const effectiveDeck = ensureDeckKqmax(deckText, datasets);
+  const searchFile = buildSearchFile(config2, effectiveDeck, variables, datasets);
+  const run2 = await runProgram("sfresco", FIT_COMMANDS, { [SEARCH_FILE]: searchFile, [DECK_FILE]: effectiveDeck }, []);
   const result = parseSfrescoOutput(run2.stdout, variables.length);
   if (result.values.length !== variables.length) {
     throw new Error(`SFRESCO did not report fitted values: ${`${run2.stdout}
@@ -27456,8 +28486,9 @@ ${run2.stderr}`.trim().split("\n").slice(-4).join(" ")}`);
   return { ...result, searchFile, stdout: run2.stdout };
 }
 async function runSfrescoScanNode(config2, deckText, variables, datasets, scan) {
-  const searchFile = buildSearchFile(config2, deckText, variables, datasets);
-  const run2 = await runProgram("sfresco", scanCommands(scan.index, scan.from, scan.to, scan.step), { [SEARCH_FILE]: searchFile, [DECK_FILE]: deckText }, []);
+  const effectiveDeck = ensureDeckKqmax(deckText, datasets);
+  const searchFile = buildSearchFile(config2, effectiveDeck, variables, datasets);
+  const run2 = await runProgram("sfresco", scanCommands(scan.index, scan.from, scan.to, scan.step), { [SEARCH_FILE]: searchFile, [DECK_FILE]: effectiveDeck }, []);
   return { points: parseSfrescoScan(run2.stdout), searchFile };
 }
 
@@ -27473,7 +28504,7 @@ var sourceShape2 = {
     angleEnd: number2().optional(),
     angleStep: number2().optional(),
     lmax: number2().optional()
-  }).optional().describe("Changes applied to an example or setup (not to a deck)")
+  }).optional().describe("Changes applied to an example or setup; with a deck they are written into it in place (the rest of the deck stays as written)")
 };
 var json2 = (value) => ({ content: [{ type: "text", text: JSON.stringify(value, null, 1) }], structuredContent: value });
 var fail = (err) => ({ content: [{ type: "text", text: `Error: ${err?.message ?? String(err)}` }], isError: true });

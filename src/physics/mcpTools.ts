@@ -1,6 +1,7 @@
 import { FRESCODeckConfig, OpticalPotential } from '../types/fresco';
 import { PRESET_REACTIONS } from './presets';
 import { generateFrescoDeck, parseFrescoDeck } from './frescoParser';
+import { patchDeckForEdit } from './deckPatch';
 import { DatasetType, FitDataset, FitParameter, FitResult, FitVariable, IntegratedQuantity, POTENTIAL_FIT_TERMS } from './sfresco';
 import { FortranRunResult } from '../fortran/frescoResult';
 
@@ -55,7 +56,16 @@ export const POTENTIAL_PARAMETER_NAMES = POTENTIAL_FIT_TERMS.map((t) => t.label)
 
 /** The setup and the deck to run, from an example, a setup object or a deck. */
 export function resolveSource(src: Source): { config: FRESCODeckConfig; deck: string } {
-  if (src.deck) return { config: parseFrescoDeck(src.deck), deck: src.deck };
+  if (src.deck) {
+    const parsed = parseFrescoDeck(src.deck);
+    const overrides = Object.entries(src.overrides ?? {}).filter(([, v]) => v !== undefined);
+    if (overrides.length === 0) return { config: parsed, deck: src.deck };
+    // Overrides are written into the deck in place; anything else in it stays as written
+    const config = { ...parsed, ...Object.fromEntries(overrides) } as FRESCODeckConfig;
+    const deck = patchDeckForEdit(src.deck, parsed, config);
+    if (deck === null) throw new Error('These overrides cannot be applied to the deck in place; edit the deck instead.');
+    return { config, deck };
+  }
   let config: FRESCODeckConfig;
   if (src.setup) config = src.setup as unknown as FRESCODeckConfig;
   else {

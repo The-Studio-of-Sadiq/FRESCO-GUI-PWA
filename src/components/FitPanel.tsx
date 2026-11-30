@@ -3,6 +3,7 @@ import { CartesianGrid, ComposedChart, ErrorBar, Legend, Line, ResponsiveContain
 import { AlertTriangle, CheckCircle2, Download, Loader2, Play, Plus, Square, Trash2, Upload } from 'lucide-react';
 import { FRESCODeckConfig } from '../types/fresco';
 import {
+  AngularScale,
   DatasetComparison,
   DatasetType,
   FitDataset,
@@ -12,6 +13,7 @@ import {
   POTENTIAL_FIT_TERMS,
   applyFitValues,
   applyFitValuesToDeck,
+  listDeformationTerms,
   locatePotentialParameter,
   parameterId,
   startingValue,
@@ -32,11 +34,30 @@ const DEFAULT_RELATIVE_ERROR = 0.1;
 const AXIS = '#94a3b8';
 const tooltipStyle = { backgroundColor: '#0f172a', border: '1px solid #334155', borderRadius: 8, color: '#f1f5f9', fontSize: 12 };
 
+type AngularObservable = 'xs' | 'ratio' | 'T10' | 'iT11' | 'T20' | 'T21' | 'T22';
+
+const TENSOR_RANK: Record<Exclude<AngularObservable, 'xs' | 'ratio'>, { k: number; q: number; label: string }> = {
+  T10: { k: 1, q: 0, label: 'T₁₀ (k=1, q=0)' },
+  iT11: { k: 1, q: 1, label: 'iT₁₁ / Ay (k=1, q=1)' },
+  T20: { k: 2, q: 0, label: 'T₂₀ (k=2, q=0)' },
+  T21: { k: 2, q: 1, label: 'T₂₁ (k=2, q=1)' },
+  T22: { k: 2, q: 2, label: 'T₂₂ (k=2, q=2)' },
+};
+
+const ISCALE_LABELS: Record<0 | 1 | 2 | 3, string> = {
+  2: 'mb/sr',
+  1: 'b/sr',
+  3: 'µb/sr',
+  0: 'fm²/sr',
+};
+
 interface DatasetDraft {
   id: number;
   type: DatasetType;
   channel: string; // "partition:state"
-  quantity: 'absolute' | 'ratio';
+  observable: AngularObservable;
+  iscale: AngularScale;
+  lab: boolean;
   /** Lab energy of an angular distribution; null follows the setup. */
   energy: number | null;
   angle: number;
@@ -71,8 +92,16 @@ const X_LABEL: Record<DatasetType, string> = {
   phase: 'E lab (MeV)',
 };
 
-const Y_LABEL = (d: DatasetDraft) =>
-  d.type === 'phase' ? 'phase shift (deg)' : d.type === 'integrated' ? 'σ (mb)' : d.type === 'angular' && d.quantity === 'ratio' ? 'σ/σ_Ruth' : 'dσ/dΩ (mb/sr)';
+const Y_LABEL = (d: DatasetDraft) => {
+  if (d.type === 'phase') return 'phase shift (deg)';
+  if (d.type === 'integrated') return 'σ (mb)';
+  if (d.type === 'angular') {
+    if (d.observable === 'ratio') return 'σ/σ_Ruth';
+    if (d.observable !== 'xs') return d.observable;
+    return `dσ/dΩ (${ISCALE_LABELS[d.iscale as 0 | 1 | 2 | 3] ?? 'mb/sr'})`;
+  }
+  return 'dσ/dΩ (mb/sr)';
+};
 
 function parsePoints(text: string, relativeErrors: boolean): { points: FitDataset['points']; missingErrors: number } {
   const points: FitDataset['points'] = [];
@@ -98,7 +127,9 @@ export const FitPanel: React.FC<FitPanelProps> = ({ config, deckText, isCustomDe
     id: nextId++,
     type: 'angular',
     channel: '1:1',
-    quantity: 'absolute',
+    observable: 'xs',
+    iscale: 2,
+    lab: false,
     energy: null,
     angle: 90,
     integrated: 'reaction',
@@ -136,14 +167,18 @@ export const FitPanel: React.FC<FitPanelProps> = ({ config, deckText, isCustomDe
     return () => clearInterval(timer);
   }, [isRunning]);
 
-  const parsed = useMemo(() => datasets.map((d) => parsePoints(d.text, d.type !== 'phase')), [datasets]);
+  const parsed = useMemo(
+    () => datasets.map((d) => parsePoints(d.text, d.type !== 'phase' && !(d.type === 'angular' && d.observable !== 'xs' && d.observable !== 'ratio'))),
+    [datasets],
+  );
   const updateDataset = (id: number, patch: Partial<DatasetDraft>) => setDatasets((ds) => ds.map((d) => (d.id === id ? { ...d, ...patch } : d)));
+  const deformationTerms = useMemo(() => listDeformationTerms(deckText), [deckText]);
 
   // Every variable that can be offered, with its label and why it may be unavailable
   const candidates: { param: FitParameter; label: string; group: string; disabled?: string }[] = [
-    ...config.potentials.flatMap((pot, potentialIndex) =>
-      POTENTIAL_FIT_TERMS.map((term) => {
-        const at = locatePotentialParameter(deckText, potentialIndex, term.key);
+    ...config.potentials.flatMap((pot, potentialIndex) => [
+      ...POTENTIAL_FIT_TERMS.map((term) => {
+        const at = locatePotentialParameter(deckText, potentialIndex, term.key, pot.kp);
         return {
           param: { kind: 'potential', potentialIndex, key: term.key } as FitParameter,
           label: `${term.label} (${term.unit})`,
@@ -151,7 +186,21 @@ export const FitPanel: React.FC<FitPanelProps> = ({ config, deckText, isCustomDe
           disabled: 'error' in at ? at.error : undefined,
         };
       }),
-    ),
+      ...deformationTerms
+        .filter((t) => t.potentialIndex === potentialIndex)
+        .map((t) => ({
+          param: { kind: 'deformation', potentialIndex, pline: t.pline, col: t.col, label: t.label } as FitParameter,
+          label: `${t.label} (${t.isCoulomb ? 'e·fm^λ' : 'fm'})`,
+          group: `Potential ${potentialIndex + 1}: ${pot.name}`,
+        })),
+    ]),
+    ...deformationTerms
+      .filter((t) => t.potentialIndex >= config.potentials.length)
+      .map((t) => ({
+        param: { kind: 'deformation', potentialIndex: t.potentialIndex, pline: t.pline, col: t.col, label: t.label } as FitParameter,
+        label: `${t.label} (${t.isCoulomb ? 'e·fm^λ' : 'fm'})`,
+        group: `Potential ${t.kp}`,
+      })),
     ...transfers.map((c) => {
       const from = config.states.find((s) => s.id === c.fromStateId)?.name ?? '?';
       const to = config.states.find((s) => s.id === c.toStateId)?.name ?? '?';
@@ -170,6 +219,7 @@ export const FitPanel: React.FC<FitPanelProps> = ({ config, deckText, isCustomDe
 
   const labelOf = (p: FitParameter) => {
     if (p.kind === 'potential') return `Pot ${p.potentialIndex + 1} · ${POTENTIAL_FIT_TERMS.find((t) => t.key === p.key)?.label}`;
+    if (p.kind === 'deformation') return `Pot ${p.potentialIndex + 1} · ${p.label}`;
     if (p.kind === 'spectroscopic') return candidates.find((c) => parameterId(c.param) === parameterId(p))?.label ?? 'S';
     if (p.kind === 'normalisation') return `Normalisation, dataset ${p.dataset + 1}`;
     if (p.kind === 'rmatrix-energy') return `Pole ${p.term} energy (MeV)`;
@@ -179,11 +229,18 @@ export const FitPanel: React.FC<FitPanelProps> = ({ config, deckText, isCustomDe
   const fitDatasets = (): FitDataset[] =>
     datasets.map((d, i) => {
       const [partition, state] = d.channel.split(':').map(Number);
+      const elastic = d.channel === '1:1';
+      const obs = d.observable === 'ratio' && !elastic ? 'xs' : d.observable;
+      const tensor = obs !== 'xs' && obs !== 'ratio' ? TENSOR_RANK[obs] : undefined;
       return {
         type: d.type,
         partition,
         state,
-        quantity: d.type === 'angular' && d.channel === '1:1' ? d.quantity : 'absolute',
+        quantity: d.type === 'angular' && obs === 'ratio' ? 'ratio' : 'absolute',
+        k: tensor?.k ?? 0,
+        q: tensor?.q ?? 0,
+        iscale: tensor || obs === 'ratio' ? -1 : d.iscale,
+        lab: d.type === 'angular' || d.type === 'excitation' ? d.lab : false,
         energy: d.energy ?? config.eLab,
         angle: d.angle,
         integrated: d.integrated,
@@ -220,7 +277,7 @@ export const FitPanel: React.FC<FitPanelProps> = ({ config, deckText, isCustomDe
     setIsRunning(true);
     try {
       const run = await runSfrescoWasm(config, deckText, variables, fitDatasets());
-      setOutcome({ run, variables, starting: variables.map((v) => startingValue(config, v.param)), drafts: datasets });
+      setOutcome({ run, variables, starting: variables.map((v) => startingValue(config, v.param, deckText)), drafts: datasets });
     } catch (err: any) {
       setError(err?.message || String(err));
     } finally {
@@ -247,13 +304,17 @@ export const FitPanel: React.FC<FitPanelProps> = ({ config, deckText, isCustomDe
   const apply = () => {
     if (!outcome) return;
     const fittedConfig = applyFitValues(config, outcome.variables, outcome.run.values);
-    onApply({ config: fittedConfig, deckText: isCustomDeck ? applyFitValuesToDeck(deckText, config, outcome.variables, outcome.run.values) : undefined });
+    const hasDeform = outcome.variables.some((v) => v.param.kind === 'deformation');
+    onApply({
+      config: fittedConfig,
+      deckText: isCustomDeck || hasDeform ? applyFitValuesToDeck(deckText, config, outcome.variables, outcome.run.values) : undefined,
+    });
   };
 
   // Default scan range around the chosen variable's starting value
   const pickScanVariable = (index: number) => {
     const v = variables[index];
-    const start = v ? startingValue(config, v.param) : 0;
+    const start = v ? startingValue(config, v.param, deckText) : 0;
     const span = Math.max(Math.abs(start) * 0.2, 0.1);
     setScan({ index, from: Number((start - span).toPrecision(4)), to: Number((start + span).toPrecision(4)), step: Number((span / 5).toPrecision(3)) });
   };
@@ -351,10 +412,31 @@ export const FitPanel: React.FC<FitPanelProps> = ({ config, deckText, isCustomDe
                   {d.type === 'angular' && (
                     <>
                       <NumField label="E lab" unit="MeV" step={0.1} min={0} value={d.energy ?? config.eLab} onChange={(energy) => updateDataset(d.id, { energy })} />
-                      <SelectField label="Values are" value={elastic ? d.quantity : 'absolute'} onChange={(v) => updateDataset(d.id, { quantity: v as DatasetDraft['quantity'] })}>
-                        <option value="absolute">mb/sr</option>
+                      <SelectField
+                        label="Observable"
+                        value={!elastic && d.observable === 'ratio' ? 'xs' : d.observable}
+                        onChange={(v) => updateDataset(d.id, { observable: v as AngularObservable })}
+                      >
+                        <option value="xs">dσ/dΩ</option>
                         {elastic && <option value="ratio">σ/σ_Ruth</option>}
+                        {(Object.keys(TENSOR_RANK) as Exclude<AngularObservable, 'xs' | 'ratio'>[]).map((key) => (
+                          <option key={key} value={key}>
+                            {TENSOR_RANK[key].label}
+                          </option>
+                        ))}
                       </SelectField>
+                      {d.observable === 'xs' && (
+                        <SelectField
+                          label="Units (iscale)"
+                          value={String(d.iscale)}
+                          onChange={(v) => updateDataset(d.id, { iscale: Number(v) as AngularScale })}
+                        >
+                          <option value="2">mb/sr (iscale=2)</option>
+                          <option value="1">b/sr (iscale=1)</option>
+                          <option value="3">µb/sr (iscale=3)</option>
+                          <option value="0">fm²/sr (iscale=0)</option>
+                        </SelectField>
+                      )}
                     </>
                   )}
                   {d.type === 'excitation' && (
@@ -396,12 +478,25 @@ export const FitPanel: React.FC<FitPanelProps> = ({ config, deckText, isCustomDe
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
                   <span>
                     {points.length} points.
-                    {missingErrors > 0 && (d.type === 'phase' ? ` ${missingErrors} without errors use 1°.` : ` ${missingErrors} without errors use ${DEFAULT_RELATIVE_ERROR * 100}%.`)}
+                    {missingErrors > 0 &&
+                      (d.type === 'phase'
+                        ? ` ${missingErrors} without errors use 1°.`
+                        : d.type === 'angular' && d.observable !== 'xs' && d.observable !== 'ratio'
+                          ? ` ${missingErrors} without errors use 1.`
+                          : ` ${missingErrors} without errors use ${DEFAULT_RELATIVE_ERROR * 100}%.`)}
                   </span>
-                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                    <input type="checkbox" className="accent-cyan-500" checked={d.fitNorm} onChange={(e) => updateDataset(d.id, { fitNorm: e.target.checked })} />
-                    Fit normalisation
-                  </label>
+                  <div className="flex flex-wrap items-center gap-3">
+                    {(d.type === 'angular' || d.type === 'excitation') && (
+                      <label className="inline-flex items-center gap-1.5 cursor-pointer" title="Angles and cross sections are in the laboratory frame (lab=T)">
+                        <input type="checkbox" className="accent-cyan-500" checked={d.lab} onChange={(e) => updateDataset(d.id, { lab: e.target.checked })} />
+                        Lab frame
+                      </label>
+                    )}
+                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                      <input type="checkbox" className="accent-cyan-500" checked={d.fitNorm} onChange={(e) => updateDataset(d.id, { fitNorm: e.target.checked })} />
+                      Fit normalisation
+                    </label>
+                  </div>
                 </div>
               </div>
             </Card>
@@ -422,7 +517,7 @@ export const FitPanel: React.FC<FitPanelProps> = ({ config, deckText, isCustomDe
                     .filter((c) => c.group === group)
                     .map((c) => {
                       const id = parameterId(c.param);
-                      const start = c.param.kind === 'spectroscopic' ? startingValue(config, c.param) ** 2 : startingValue(config, c.param);
+                      const start = c.param.kind === 'spectroscopic' ? startingValue(config, c.param, deckText) ** 2 : startingValue(config, c.param, deckText);
                       return (
                         <label key={id} title={c.disabled} className={`flex items-center gap-2 text-sm ${c.disabled ? 'text-slate-600' : 'text-slate-300 cursor-pointer'}`}>
                           <input type="checkbox" className="accent-cyan-500" disabled={!!c.disabled} checked={selected.has(id) && !c.disabled} onChange={() => toggle(id)} />
@@ -677,7 +772,8 @@ export const FitPanel: React.FC<FitPanelProps> = ({ config, deckText, isCustomDe
 const DatasetPlot: React.FC<{ index: number; draft?: DatasetDraft; before?: DatasetComparison; after: DatasetComparison }> = ({ index, draft, before, after }) => {
   if (!draft || after.rows.length === 0) return null;
   const rows = after.rows.map((r, k) => ({ x: r.x, datum: r.datum, error: r.error, fitted: r.theory, start: before?.rows[k]?.theory }));
-  const log = draft.type !== 'phase' && rows.every((r) => r.datum > 0 && r.fitted > 0);
+  const isAnalysing = draft.type === 'angular' && draft.observable !== 'xs' && draft.observable !== 'ratio';
+  const log = draft.type !== 'phase' && !isAnalysing && rows.every((r) => r.datum > 0 && r.fitted > 0);
   return (
     <div>
       <div className="text-xs text-slate-400 mb-1">

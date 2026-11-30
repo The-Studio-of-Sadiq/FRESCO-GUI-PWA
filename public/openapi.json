@@ -85,7 +85,7 @@
           "example": { "type": "string", "description": "Example id from /api/examples" },
           "setup": { "type": "object", "description": "Setup object as in /api/examples (title, eLab, dr, rmatch, rmax, lmax, angleStart, angleEnd, angleStep, partitions, states, potentials, boundStates, couplings)" },
           "deck": { "type": "string", "description": "A FRESCO namelist input deck; runs exactly as written" },
-          "overrides": { "type": "object", "description": "Numbers applied to an example or setup: eLab, angleStart, angleEnd, angleStep, lmax", "additionalProperties": { "type": "number" } }
+          "overrides": { "type": "object", "description": "Numbers applied to an example, setup or deck (a deck is edited in place): eLab, angleStart, angleEnd, angleStep, lmax", "additionalProperties": { "type": "number" } }
         }
       },
       "RunOptions": {

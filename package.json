@@ -12,6 +12,7 @@
     "lint": "tsc --noEmit",
     "validate": "node validations/compare.mjs",
     "validate:sfresco": "node validations/sfresco/check.mjs",
+    "validate:forms": "tsx validations/forms/roundtrip.mts",
     "build:api": "node scripts/build-api.mjs"
   },
   "dependencies": {

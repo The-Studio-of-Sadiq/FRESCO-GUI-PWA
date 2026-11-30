@@ -4,7 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { FRESCODeckConfig } from '../types/fresco';
 import { generateFrescoDeck } from '../physics/frescoParser';
-import { buildFortranRunResult, failedFortranRun, FortranRunResult, FRESCO_OUTPUT_FILES, projectileSpinOf } from './frescoResult';
+import { buildFortranRunResult, failedFortranRun, FortranRunResult, MAX_OUTPUT_FILE_BYTES, projectileSpinOf, sanitizeInputFilename } from './frescoResult';
 
 export type { FortranRunResult } from './frescoResult';
 
@@ -24,6 +24,24 @@ export interface FortranEngineStatus {
 export interface FortranRunOptions {
   workingDir?: string;
   timeoutMs?: number;
+  inputFiles?: Record<string, string>;
+}
+
+function readCappedTextFile(filePath: string): string | null {
+  const stat = fs.statSync(filePath);
+  if (!stat.isFile() || stat.size <= 0) return null;
+  const toRead = Math.min(stat.size, MAX_OUTPUT_FILE_BYTES);
+  const buf = Buffer.allocUnsafe(toRead);
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const bytesRead = fs.readSync(fd, buf, 0, toRead, 0);
+    const slice = bytesRead < toRead ? buf.subarray(0, bytesRead) : buf;
+    if (slice.subarray(0, Math.min(slice.length, 1024)).includes(0)) return null;
+    const text = slice.toString('utf-8');
+    return stat.size > MAX_OUTPUT_FILE_BYTES ? `${text}\n[truncated at 5 MB]\n` : text;
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 const SOURCE_DIR = path.join(process.cwd(), 'src', 'source');
@@ -142,6 +160,15 @@ export async function runFortranFresco(
 
   const inputPath = path.join(runDir, 'fresco.in');
   fs.writeFileSync(inputPath, deckText, 'utf-8');
+  const inputNames = new Set<string>(['fresco.in']);
+  if (options.inputFiles) {
+    for (const [rawName, content] of Object.entries(options.inputFiles)) {
+      const safe = sanitizeInputFilename(rawName);
+      if (!safe || safe === 'fresco.in' || typeof content !== 'string') continue;
+      fs.writeFileSync(path.join(runDir, safe), content, 'utf-8');
+      inputNames.add(safe);
+    }
+  }
 
   return new Promise((resolve) => {
     const timeoutMs = options.timeoutMs || 15000;
@@ -173,11 +200,16 @@ export async function runFortranFresco(
     child.on('close', (code) => {
       clearTimeout(timer);
 
-      // Read output files produced by Fortran FRESCO
+      // Read all non-empty text output files produced by Fortran FRESCO
       const files: Record<string, string> = {};
-      for (const name of FRESCO_OUTPUT_FILES) {
-        const filePath = path.join(runDir, name);
-        if (fs.existsSync(filePath)) files[name] = fs.readFileSync(filePath, 'utf-8');
+      for (const name of fs.readdirSync(runDir)) {
+        if (inputNames.has(name)) continue;
+        try {
+          const content = readCappedTextFile(path.join(runDir, name));
+          if (content !== null) files[name] = content;
+        } catch {
+          // ignore unreadable entries
+        }
       }
 
       // Cleanup run directory

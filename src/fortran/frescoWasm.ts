@@ -8,11 +8,12 @@ import {
   FitVariable,
   SEARCH_FILE,
   buildSearchFile,
+  ensureDeckKqmax,
   parseSfrescoOutput,
   parseSfrescoScan,
   scanCommands,
 } from '../physics/sfresco';
-import { buildFortranRunResult, failedFortranRun, FortranRunResult, FRESCO_OUTPUT_FILES, projectileSpinOf } from './frescoResult';
+import { buildFortranRunResult, failedFortranRun, FortranRunResult, projectileSpinOf } from './frescoResult';
 
 // Browser-side runner for the official FRESCO and SFRESCO Fortran compiled to
 // WebAssembly (public/fresco, built by wasm/build.sh). Needs no server, so it works on
@@ -35,7 +36,7 @@ interface WorkerJob {
   program: 'fresco' | 'sfresco';
   input: string;
   inputFiles?: Record<string, string>;
-  outputFiles: string[];
+  outputFiles: string[] | 'all';
   timeoutMs: number;
 }
 
@@ -91,12 +92,12 @@ export function cancelSfresco() {
   resetWorker('sfresco', 'Fit cancelled');
 }
 
-export async function runFrescoWasm(deck: string | FRESCODeckConfig): Promise<FortranRunResult> {
+export async function runFrescoWasm(deck: string | FRESCODeckConfig, inputFiles?: Record<string, string>): Promise<FortranRunResult> {
   const start = performance.now();
   const input = typeof deck === 'string' ? deck : generateFrescoDeck(deck);
   // FRESCO reads its input lines from stdin; make sure the last one is terminated.
   const stdin = input.endsWith('\n') ? input : `${input}\n`;
-  const response = await runJob({ program: 'fresco', input: stdin, outputFiles: FRESCO_OUTPUT_FILES, timeoutMs: RUN_TIMEOUT_MS });
+  const response = await runJob({ program: 'fresco', input: stdin, inputFiles, outputFiles: 'all', timeoutMs: RUN_TIMEOUT_MS });
 
   const executionTimeMs = performance.now() - start;
   if (response.error) return failedFortranRun(ENGINE, response.error, executionTimeMs, response.stdout);
@@ -120,11 +121,12 @@ export interface SfrescoRun extends FitResult {
 }
 
 async function runSfresco(config: FRESCODeckConfig, deckText: string, variables: FitVariable[], datasets: FitDataset[], commands: string) {
-  const searchFile = buildSearchFile(config, deckText, variables, datasets);
+  const effectiveDeck = ensureDeckKqmax(deckText, datasets);
+  const searchFile = buildSearchFile(config, effectiveDeck, variables, datasets);
   const response = await runJob({
     program: 'sfresco',
     input: commands,
-    inputFiles: { [SEARCH_FILE]: searchFile, [DECK_FILE]: deckText },
+    inputFiles: { [SEARCH_FILE]: searchFile, [DECK_FILE]: effectiveDeck },
     outputFiles: [],
     timeoutMs: FIT_TIMEOUT_MS,
   });
