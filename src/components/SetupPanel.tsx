@@ -170,7 +170,11 @@ export const SetupPanel: React.FC<SetupPanelProps> = ({ config, onChange, preset
     if (!model || !entrance) return;
     const { target: t, projectile: p } = entrance;
     const calculated = model.calculate(t.massNumber, t.chargeNumber, p.massNumber, p.chargeNumber, config.eLab);
-    updatePotential({ ...calculated, id: pot.id, name: `${model.name} (${p.name} + ${t.name})` });
+    // Replace the whole potential: extra terms, radius masses or raw cards from an imported deck must not survive.
+    const idx = config.potentials.indexOf(pot);
+    const replaced: OpticalPotential = { ...calculated, id: pot.id, name: `${model.name} (${p.name} + ${t.name})` };
+    if (pot.kp !== undefined) replaced.kp = pot.kp;
+    set('potentials', config.potentials.map((q, i) => (i === idx ? replaced : q)));
   };
 
   return (
