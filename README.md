@@ -141,4 +141,4 @@ Upstream flang cannot target WebAssembly yet, so the script compiles to Win64 LL
 
 ## License
 
-Distributed under the MIT License. FRESCO source code belongs to its respective authors (I.J. Thompson).
+Distributed under the GNU General Public License, version 3 or (at your option) any later version (GPL-3.0-or-later); see [LICENSE](LICENSE). FRESCO and SFRESCO (`src/source/`, compiled into `public/fresco/`) are by I.J. Thompson and are themselves distributed under GPL version 3 or later; their copyright notices are kept as written.
